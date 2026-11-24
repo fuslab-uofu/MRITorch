@@ -37,9 +37,12 @@ and `oversamp` (grid oversampling, default 2.0); the defaults agree with the
 exact `backend="direct"` sums to a relative error of about 1e-5.
 `reconstruct_mpme` and `calibration_maps` accept the same `backend`,
 `numpoints` and `oversamp` arguments. CPU
-parallelism follows `torch.set_num_threads`. On GPU, the NUFFT is tested on
-CUDA (`python -m pytest --run-gpu`); the other reconstruction steps are only
-tested on CPU so far.
+parallelism follows `torch.set_num_threads`. On GPU, the NUFFT and
+`reconstruct_mpme` are tested on CUDA (`python -m pytest --run-gpu`); the
+other reconstruction steps are only tested on CPU so far.
+`reconstruct_mpme(..., device="cuda")` keeps the k-space where it is (e.g. in
+RAM) and moves one readout plane at a time to the GPU, so a full 3D MPME scan
+does not need to fit in GPU memory; results are returned on the CPU.
 
 ### Siemens raw data (optional)
 

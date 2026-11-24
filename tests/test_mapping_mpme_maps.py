@@ -97,6 +97,34 @@ class TestB0Slope(unittest.TestCase):
         self.assertFalse(out["testable"])
 
 
+class TestB0SlopeWrap(unittest.TestCase):
+    def test_drift_aware_limit_excludes_wrapped_voxels(self):
+        # scan b has a +20 Hz drift and wraps at +-86.8 Hz (dTE 5.76 ms): voxels with a near +70 Hz wrap in b
+        g = torch.Generator().manual_seed(0)
+        a = (torch.rand(50000, generator=g, dtype=torch.float64) * 140 - 70)
+        b = a + 20.0 + 1.0 * torch.randn(a.shape, generator=g, dtype=torch.float64)
+        nyq = 1e3 / (2 * 5.76)
+        b = torch.remainder(b + nyq, 2 * nyq) - nyq
+        m = torch.ones_like(a, dtype=torch.bool)
+        self.assertGreater(abs(compare_b0_slope(a, b, m)["slope"] - 1), 0.05)             # wrapped voxels bias it
+        out = compare_b0_slope(a, b, m, wrap_b_hz=nyq)
+        self.assertAlmostEqual(out["slope"], 1.0, delta=0.01)
+        self.assertAlmostEqual(out["drift_hz"], 20.0, delta=0.5)
+        self.assertAlmostEqual(out["intercept"], 20.0, delta=0.5)
+
+    def test_negative_drift_and_noisy_reference(self):
+        # drift -25 Hz, noise on both scans (selection on a noisy b0_a truncates the fit range slightly)
+        g = torch.Generator().manual_seed(1)
+        truth = torch.rand(80000, generator=g, dtype=torch.float64) * 140 - 70
+        a = truth + 1.0 * torch.randn(truth.shape, generator=g, dtype=torch.float64)
+        nyq = 1e3 / (2 * 5.76)
+        b = truth - 25.0 + 1.0 * torch.randn(truth.shape, generator=g, dtype=torch.float64)
+        b = torch.remainder(b + nyq, 2 * nyq) - nyq
+        out = compare_b0_slope(a, b, torch.ones_like(a, dtype=torch.bool), wrap_b_hz=nyq)
+        self.assertAlmostEqual(out["drift_hz"], -25.0, delta=0.5)
+        self.assertAlmostEqual(out["slope"], 1.0, delta=0.01)
+
+
 class TestB0SlopeDegenerate(unittest.TestCase):
     def test_empty_and_constant(self):
         a = torch.full((50,), 200.0, dtype=torch.float64)                 # all outside |f| < 70 Hz

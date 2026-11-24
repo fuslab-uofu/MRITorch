@@ -9,7 +9,7 @@ of the echo spacing.
 """
 from __future__ import annotations
 import math
-from typing import Sequence
+from typing import Optional, Sequence
 
 import torch
 
@@ -107,6 +107,8 @@ def compare_b0_slope(
         mask: torch.Tensor,
         max_abs_hz: float=70.0,
         min_spread_hz: float=10.0,
+        wrap_b_hz: Optional[float]=None,
+        wrap_margin_hz: float=10.0,
         ) -> dict[str, float | bool]:
     """
     Orthogonal (Deming, equal noise) regression of ``b0_b`` on ``b0_a`` inside `mask`.
@@ -116,17 +118,30 @@ def compare_b0_slope(
     means equal scale; the intercept is the frequency drift between the scans.
     If the selected field spread (5th-95th percentile) is below
     `min_spread_hz`, the slope is reported as not testable.
+
+    If ``b0_b`` wraps at ``+-wrap_b_hz`` (``1 / (2 dTE)``) and the scans differ
+    by a frequency drift d, voxels of ``b0_a`` near the selection limit can
+    wrap in ``b0_b``. With `wrap_b_hz` given, d is estimated as the median of
+    ``b0_b - b0_a`` over the selection and voxels are further restricted to
+    ``|b0_a + d| < wrap_b_hz - wrap_margin_hz`` (still a selection on ``b0_a``
+    plus one scalar). The estimate is returned as ``drift_hz`` (NaN if unused).
     """
     sel = mask & torch.isfinite(b0_a) & torch.isfinite(b0_b) & (b0_a.abs() < max_abs_hz)
+    drift = math.nan
+    if wrap_b_hz is not None and bool(sel.any()):
+        drift = (b0_b[sel] - b0_a[sel]).to(torch.float64).median().item()
+        sel = sel & ((b0_a + drift).abs() < wrap_b_hz - wrap_margin_hz)
     x, y = b0_a[sel].to(torch.float64), b0_b[sel].to(torch.float64)
     if x.numel() < 3:
-        return {"slope": math.nan, "intercept": math.nan, "spread_hz": 0.0, "n": int(x.numel()), "testable": False}
+        return {"slope": math.nan, "intercept": math.nan, "spread_hz": 0.0, "n": int(x.numel()), "testable": False,
+                "drift_hz": drift}
     q = torch.quantile(x, torch.tensor([0.05, 0.95], dtype=torch.float64, device=x.device))
     spread = (q[1] - q[0]).item()
     xm, ym = x.mean(), y.mean()
     sxx, syy, sxy = ((x - xm) ** 2).mean(), ((y - ym) ** 2).mean(), ((x - xm) * (y - ym)).mean()
     if sxy.abs().item() == 0.0:
-        return {"slope": math.nan, "intercept": math.nan, "spread_hz": spread, "n": int(x.numel()), "testable": False}
+        return {"slope": math.nan, "intercept": math.nan, "spread_hz": spread, "n": int(x.numel()), "testable": False,
+                "drift_hz": drift}
     slope = ((syy - sxx) + torch.sqrt((syy - sxx) ** 2 + 4 * sxy ** 2)) / (2 * sxy)
     return {"slope": slope.item(), "intercept": (ym - slope * xm).item(), "spread_hz": spread,
-            "n": int(sel.sum()), "testable": spread >= min_spread_hz}
+            "n": int(sel.sum()), "testable": spread >= min_spread_hz, "drift_hz": drift}

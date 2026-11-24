@@ -105,6 +105,7 @@ def espirit_maps(
         threshold_mode: str="eigenvalue",
         phase_reference: str="principal",
         n_spatial: Optional[int]=None,
+        eigh_chunk: Optional[int]=2048,
         ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     ESPIRiT sensitivity maps of fully sampled, centered k-space.
@@ -128,6 +129,10 @@ def espirit_maps(
         pixel). Magnitudes and the SENSE combination's magnitude do not depend on this choice.
     n_spatial : int, optional
         Number of trailing spatial dims; defaults to all dims after the coil axis.
+    eigh_chunk : int, optional
+        Pixels per batched eigendecomposition (None: all at once). The per-pixel problems are independent, so the
+        result does not depend on it; it bounds the CUDA eigh workspace (~0.66 MB per 20x20 matrix, ~17 GB for a
+        160x160 plane in one batch).
 
     Returns
     -------
@@ -154,7 +159,11 @@ def espirit_maps(
     vhat = vhat.reshape(n_keep, n_coil, n_pix).permute(2, 1, 0)   # (pix, coil, keep)
 
     G = (vhat @ vhat.conj().transpose(-1, -2)) / k_vol            # (pix, coil, coil)
-    evals, evecs = torch.linalg.eigh(G)                            # ascending
+    step = n_pix if eigh_chunk is None else int(eigh_chunk)
+    parts = [torch.linalg.eigh(G[i:i + step]) for i in range(0, n_pix, step)]
+    evals = torch.cat([p[0] for p in parts])                       # ascending
+    evecs = torch.cat([p[1] for p in parts])
+    del parts
     out_maps, out_ev = [], []
     for m in range(n_maps):
         ev = evals[:, -1 - m]

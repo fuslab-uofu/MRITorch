@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from mritorch.coils import espirit_maps, sense_combine, sos
@@ -106,3 +107,41 @@ class TestGauge(unittest.TestCase):
         m, ev = espirit_maps(torch.from_numpy(d["ksp"]), calib_size=16, kernel_size=5, n_maps=2, crop=0.0)
         self.assertEqual(tuple(m.shape), (2, 8, 48, 48))
         self.assertTrue(torch.all(ev[0] >= ev[1] - 1e-6))
+
+
+class TestEighChunk(unittest.TestCase):
+    """Per-pixel eigendecompositions are independent: chunking them must not change the maps (it bounds the
+    batched CUDA eigh workspace, ~0.66 MB per 20x20 matrix, i.e. 17 GB for one 160x160 plane in one batch)."""
+
+    def test_chunked_equals_unchunked(self):
+        k = torch.from_numpy(np.load(FIXTURE)["ksp"])
+        m_full, ev_full = espirit_maps(k, calib_size=16, kernel_size=5, eigh_chunk=None)
+        m_chunk, ev_chunk = espirit_maps(k, calib_size=16, kernel_size=5, eigh_chunk=97)   # not a divisor of 48*48
+        self.assertTrue(torch.equal(ev_full, ev_chunk))
+        self.assertTrue(torch.equal(m_full, m_chunk))
+
+    @pytest.mark.gpu
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_default_chunk_bounds_gpu_memory(self):
+        g = torch.Generator().manual_seed(0)
+        k = torch.randn(20, 160, 160, dtype=torch.complex64, generator=g).cuda()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        espirit_maps(k, calib_size=24, kernel_size=6)
+        # unchunked: 19.9 GB. Chunked: 6.0 GB, the rest being pad/vhat (noise data keeps all 720 kernel vectors)
+        self.assertLess((torch.cuda.max_memory_allocated() - base) / 1e9, 8.0)
+
+
+
+@pytest.mark.gpu
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestEighChunkCuda(unittest.TestCase):
+    def test_chunked_equals_unchunked_on_cuda(self):
+        # the CUDA batched eigh may pick a different solver for a different batch size: equal to float32 precision
+        k = torch.from_numpy(np.load(FIXTURE)["ksp"]).cuda()
+        m_full, ev_full = espirit_maps(k, calib_size=16, kernel_size=5, eigh_chunk=None)
+        m_chunk, ev_chunk = espirit_maps(k, calib_size=16, kernel_size=5, eigh_chunk=97)
+        self.assertLess(float((ev_full - ev_chunk).abs().max()), 1e-5)
+        inside = ev_full[0] >= 0.8
+        self.assertLess(float((m_full - m_chunk).abs()[:, :, inside].max()), 1e-4)

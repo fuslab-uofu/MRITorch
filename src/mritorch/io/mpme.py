@@ -65,6 +65,10 @@ def read_mpme(
     """
     Read an MPME scan.
 
+    Acquisitions flagged ``ACQ_IS_REVERSE`` (bipolar, no-flyback readouts) are
+    reversed as a whole before the pathway segments are split, which restores
+    both the sample order and the pathway order.
+
     Parameters
     ----------
     path : str or Path
@@ -101,7 +105,8 @@ def read_mpme(
         idx = head["idx"]
         lin, par, eco = (np.asarray(idx[k]) for k in ("kspace_encode_step_1", "kspace_encode_step_2", "contrast"))
         flags = np.asarray(head["flags"])
-        noise = (flags & (np.uint64(1) << np.uint64(18))) != 0
+        noise = (flags & (np.uint64(1) << np.uint64(18))) != 0                 # ACQ_IS_NOISE_MEASUREMENT (flag 19)
+        reverse = (flags & (np.uint64(1) << np.uint64(21))) != 0               # ACQ_IS_REVERSE (flag 22)
         use = ~noise
         if not use.any():
             raise ValueError(f"No imaging acquisitions in {path}")
@@ -135,6 +140,9 @@ def read_mpme(
                 continue
             rows = d[i0:i1]
             blocks = np.stack([np.asarray(rows["data"][j]).view(np.complex64).reshape(n_coil, n_samp) for j in sel])
+            rev = reverse[i0:i1][sel]
+            if rev.any():                                             # bipolar readout: the whole multi-pathway
+                blocks[rev] = blocks[rev, :, ::-1]                    # window is time-reversed (D10)
             x = torch.from_numpy(blocks).reshape(len(sel), n_coil, n_pwy, n_kx)
             if win is not None:
                 x = x * win

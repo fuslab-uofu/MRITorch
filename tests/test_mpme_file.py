@@ -106,6 +106,32 @@ class TestReadMpmeFile(unittest.TestCase):
         self.assertEqual(img.geometry, g)
         self.assertEqual(img.meta["pathways"], [1, 0, -1])
 
+    def test_reversed_readouts_restored(self):
+        from mritorch.io import read_mpme
+        write_mpme_file(self.path, self.k, n_x=4)
+        ref = read_mpme(self.path, pathways=(1, 0, -1), n_x=4, readout_window=None)
+        rev_path = os.path.join(self.tmp.name, "rev.h5")
+        write_mpme_file(rev_path, self.k, n_x=4, reverse_contrasts=(1,))
+        rev = read_mpme(rev_path, pathways=(1, 0, -1), n_x=4, readout_window=None)
+        self.assertTrue(torch.allclose(rev.data, ref.data, atol=1e-5))     # samples and pathway assignment
+
+
+class TestAlignPlanes(unittest.TestCase):
+    def test_removes_per_plane_phase(self):
+        from mritorch.recon.radial import align_planes
+        g = torch.Generator().manual_seed(0)
+        x, y, z = torch.meshgrid(torch.linspace(-1, 1, 12), torch.linspace(-1, 1, 16), torch.linspace(-1, 1, 16),
+                                 indexing="ij")
+        obj = ((x ** 2 + y ** 2 + z ** 2) < 0.8).to(torch.cfloat) * torch.exp(1j * 0.5 * y)
+        im = obj[..., None, None] * torch.tensor([[1.0, 0.6, 0.4], [0.9, 0.5, 0.3]], dtype=torch.cfloat)  # (x,N1,N2,pwy,echo)
+        gauge = torch.exp(1j * 2 * torch.pi * torch.rand(12, generator=g))
+        scrambled = im * gauge[:, None, None, None, None]
+        out = align_planes(scrambled, pathway_index=0)
+        rel = out / im                                                      # one global phase left
+        rel = rel[im.abs() > 0]
+        self.assertLess(float((rel / rel[0] - 1).abs().max()), 1e-5)
+        self.assertTrue(torch.allclose(out.abs(), scrambled.abs()))
+
 
 if __name__ == "__main__":
     unittest.main()

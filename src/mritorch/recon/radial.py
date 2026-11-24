@@ -321,11 +321,15 @@ def reconstruct_mpme(
         oversamp: float=2.0,
         progress: Optional[Callable[[int, int], None]]=None,
         return_maps: bool=False,
+        device: Optional[str | torch.device]=None,
         ):
     """
     Reconstruct every readout plane of an `mritorch.io.mpme.MpmeKSpace` (calibration from the p = 0 pathway of the
     first echo window, solution for all pathways and echoes at once). ``backend``, ``numpoints`` and ``oversamp``
-    configure both NUFFTs (see `Nufft2d`); each is built once and reused for every plane.
+    configure both NUFFTs (see `Nufft2d`); each is built once and reused for every plane. With ``device`` (e.g.
+    'cuda') the operators are built there and each plane's k-space is moved there in turn; ``mk.data`` stays where it
+    is and the result is returned on the CPU (a full MPME k-space does not fit next to the ESPIRiT calibration on a
+    24 GB GPU).
 
     Returns
     -------
@@ -336,25 +340,30 @@ def reconstruct_mpme(
     data = mk.data                                                        # (x, samp, view, coil, pwy, echo)
     n_x, n_samp, n_view, n_coil, n_pwy, n_eco = data.shape
     shape = tuple(shape) if shape is not None else (n_samp, n_samp)
-    traj = radial_trajectory(n_samp, n_view, mk.angle_increment)
-    nu = Nufft2d(traj, shape, backend=backend, numpoints=numpoints, oversamp=oversamp)
-    nu_cal = calibration_nufft(n_samp, n_view, mk.angle_increment, shape, calib_reduction,
-                               backend=backend, numpoints=numpoints, oversamp=oversamp)
+    dev = torch.device(device) if device is not None else data.device
+    with dev:
+        traj = radial_trajectory(n_samp, n_view, mk.angle_increment)
+        nu = Nufft2d(traj, shape, backend=backend, numpoints=numpoints, oversamp=oversamp)
+        nu_cal = calibration_nufft(n_samp, n_view, mk.angle_increment, shape, calib_reduction,
+                                   backend=backend, numpoints=numpoints, oversamp=oversamp)
     planes = list(range(n_x)) if planes is None else list(planes)
-    out = torch.zeros(len(planes), *shape, n_pwy, n_eco, dtype=torch.complex64)
-    all_maps = torch.zeros(len(planes), n_coil, *shape, dtype=torch.complex64) if return_maps else None
-    for i, x in enumerate(planes):
-        kr = data[x]                                                      # (samp, view, coil, pwy, echo)
-        maps = calibration_maps(kr[..., mk.calib_index, 0], mk.angle_increment, shape, calib_reduction,
-                                espirit=espirit, nufft=nu_cal)
-        y = kr.permute(4, 3, 2, 0, 1)                                    # (echo, pwy, coil, samp, view)
-        y = y.reshape(n_eco * n_pwy, n_coil, n_samp * n_view)            # flatten (samp, view): matches traj.reshape(2, -1)
-        x_img = sense_cg(y, nu, maps, reg=reg, n_iter=n_iter)            # (echo*pwy, N1, N2)
-        out[i] = x_img.reshape(n_eco, n_pwy, *shape).permute(2, 3, 1, 0).to(torch.complex64)
-        if all_maps is not None:
-            all_maps[i] = maps
-        if progress is not None:
-            progress(i + 1, len(planes))
+    out_dev = torch.device("cpu") if device is not None else data.device
+    out = torch.zeros(len(planes), *shape, n_pwy, n_eco, dtype=torch.complex64, device=out_dev)
+    all_maps = (torch.zeros(len(planes), n_coil, *shape, dtype=torch.complex64, device=out_dev)
+                if return_maps else None)
+    with dev:                                                             # helpers allocate on the default device
+        for i, x in enumerate(planes):
+            kr = data[x].to(dev)                                              # (samp, view, coil, pwy, echo)
+            maps = calibration_maps(kr[..., mk.calib_index, 0], mk.angle_increment, shape, calib_reduction,
+                                    espirit=espirit, nufft=nu_cal)
+            y = kr.permute(4, 3, 2, 0, 1)                                    # (echo, pwy, coil, samp, view)
+            y = y.reshape(n_eco * n_pwy, n_coil, n_samp * n_view)            # flatten (samp, view): matches traj.reshape(2, -1)
+            x_img = sense_cg(y, nu, maps, reg=reg, n_iter=n_iter)            # (echo*pwy, N1, N2)
+            out[i] = x_img.reshape(n_eco, n_pwy, *shape).permute(2, 3, 1, 0).to(torch.complex64).to(out_dev)
+            if all_maps is not None:
+                all_maps[i] = maps.to(out_dev)
+            if progress is not None:
+                progress(i + 1, len(planes))
     return (out, all_maps) if return_maps else out
 
 
@@ -383,3 +392,40 @@ def mpme_image(im: torch.Tensor, mk) -> "Image":
                          "(planes subset or non-default shape?)")
     return Image(data=im.permute(3, 4, 2, 1, 0).contiguous(), dims=("pathway", "echo", "z", "y", "x"),
                  geometry=mk.geometry, header=mk.header, meta={"pathways": [int(p) for p in mk.pathways]})
+
+
+def align_planes(im: torch.Tensor, pathway_index: int=0, echo_index: int=0, threshold: float=0.1) -> torch.Tensor:
+    """
+    Make the global phase of the readout planes of an MPME image consistent.
+
+    Each readout plane of `reconstruct_mpme` has an arbitrary global phase
+    (the gauge of its ESPIRiT maps), which matters for any operation that
+    mixes planes, e.g. a 3D k-space window. Starting from the plane with the
+    most signal, each plane is rotated to be in phase with its already
+    aligned neighbour, using the overlap of one pathway/echo image over
+    voxels above `threshold` of each plane's maximum (port of MPME
+    ``mpme_align_planes.align_neighbours``). Magnitudes and the phase
+    relations between pathways and echoes inside a plane are unchanged.
+
+    Parameters
+    ----------
+    im : torch.Tensor
+        ``(x, N1, N2, pathway, echo)`` from `reconstruct_mpme`.
+    pathway_index, echo_index : int, optional
+        Image used for the overlap (default: first pathway index, first echo;
+        pass the index of p = 0).
+    """
+    ref = im[..., pathway_index, echo_index]
+    power = ref.abs().sum(dim=(1, 2))
+    centre = int(torch.argmax(power))
+    out = im.clone()
+    for step in (1, -1):
+        prev, x = centre, centre + step
+        while 0 <= x < im.shape[0]:
+            a, b = out[prev, :, :, pathway_index, echo_index], out[x, :, :, pathway_index, echo_index]
+            m = (a.abs() > threshold * a.abs().max()) & (b.abs() > threshold * b.abs().max())
+            if int(m.sum()) > 20:
+                ph = torch.angle(torch.vdot(a[m], b[m]))
+                out[x] = out[x] * torch.exp(-1j * ph)
+            prev, x = x, x + step
+    return out
