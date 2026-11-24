@@ -543,3 +543,17 @@ def fibonacci(num: int) -> int:
  
     # return the fibonacci of num - 1 & num - 2
     return fibonacci(num - 1) + fibonacci(num - 2)
+
+
+class TestRecoveryOnlyZ0(unittest.TestCase):
+    """Regression: T1 recovery must enter Z_0 only, so matrix and vector representations agree."""
+
+    def test_matrix_matches_vector_with_t1_and_imperfect_pulses(self):
+        fa = [72.0] + [144.0, 0.0] * 6
+        ph = [0.0] + [90.0, 0.0] * 6
+        kw = dict(fa_steps=fa, phase_steps=ph, time_steps=[4.1] * len(fa), dephase_steps=[1] * len(fa),
+                  save_steps=[0] + [1, 0] * 6, B1=0.8, T1=60.0, T2=80.0)
+        mat = epg.simulate_events(**kw)                                  # (3, K, saves)
+        F, Z = epg.simulate_events(state_representation="vector", **kw)  # (2K-1, saves), (K, saves)
+        self.assertTrue(torch.allclose(mat[0, 0], F[0], atol=1e-6))      # F+_0 at every echo
+        self.assertTrue(torch.allclose(mat[2], Z, atol=1e-6))

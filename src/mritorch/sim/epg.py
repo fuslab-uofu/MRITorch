@@ -34,7 +34,10 @@ def _simulate_events_matrix(
 
         # Relaxation
         E_relax, E_recover = relaxation_operator(time_steps[i], T1, T2, M0)
-        state = E_relax[..., None] * state + E_recover[..., None]
+        state = E_relax[..., None] * state
+        # T1 recovery feeds only the Z_0 state (adding it to every order made imperfect pulses
+        # convert spurious longitudinal states into signal)
+        state[..., 2, 0] = state[..., 2, 0] + E_recover[..., 2]
 
         # Dephasing
         state = dephase_matrix(state, int(dephase_steps[i]))
