@@ -105,5 +105,64 @@ class TestDrift(unittest.TestCase):
         self.assertTrue(torch.allclose(out, ks, atol=1e-5))
 
 
+class TestFixedWeightCombine(unittest.TestCase):
+    """Coherent combine with spatially constant weights (body coil read out on two receive paths)."""
+
+    def test_recovers_object_and_weights(self):
+        from mritorch.coils import fixed_weight_combine
+        g = torch.Generator().manual_seed(0)
+        y, x = torch.meshgrid(torch.linspace(-1, 1, 40), torch.linspace(-1, 1, 40), indexing="ij")
+        obj = torch.exp(-((x ** 2 + y ** 2) / 0.5)) * torch.exp(1j * 0.4 * x)
+        gain = torch.tensor([0.78, 1.0 * torch.exp(torch.tensor(-2.5j)).item()], dtype=torch.cfloat)
+        psi = torch.tensor([[1.0, 0.05], [0.05, 1.5]], dtype=torch.cfloat)
+        L = torch.linalg.cholesky(psi)
+        noise = 0.01 * (L @ torch.randn(2, 40 * 40, dtype=torch.cfloat, generator=g)).reshape(2, 40, 40)
+        coils = gain[:, None, None] * obj + noise
+        mask = obj.abs() > 0.3
+        b, w = fixed_weight_combine(coils, psi, mask, coil_dim=0)
+        # combined image proportional to the object (up to a global complex constant)
+        ratio = b[mask] / obj[mask]
+        self.assertLess((ratio.abs().std() / ratio.abs().mean()).item(), 0.02)
+        # weights collinear with Psi^-1 g
+        wo = torch.linalg.solve(psi, gain)
+        cos = abs(torch.vdot(w, wo)) / (torch.linalg.vector_norm(w) * torch.linalg.vector_norm(wo))
+        self.assertGreater(cos.item(), 0.999)
+
+    def test_noise_normalised(self):
+        from mritorch.coils import fixed_weight_combine
+        g = torch.Generator().manual_seed(1)
+        psi = torch.tensor([[2.0, 0.3], [0.3, 1.0]], dtype=torch.cfloat)
+        L = torch.linalg.cholesky(psi)
+        pure = (L @ torch.randn(2, 200000, dtype=torch.cfloat, generator=g)).reshape(2, 400, 500)
+        signal = torch.ones(2, 400, 500, dtype=torch.cfloat) * torch.tensor([1.0, 0.5j])[:, None, None]
+        _, w = fixed_weight_combine(signal + 1e-6, psi, torch.ones(400, 500, dtype=torch.bool), coil_dim=0)
+        out = torch.einsum("c,c...->...", w.conj(), pure)
+        self.assertAlmostEqual((abs(out) ** 2).mean().item(), 1.0, delta=0.02)   # unit complex noise variance
+
+    def test_complex_covariance_default_coil_dim_and_broadcast_mask(self):
+        from mritorch.coils import fixed_weight_combine
+        g = torch.Generator().manual_seed(2)
+        psi = torch.tensor([[1.0, 0.3 + 0.4j], [0.3 - 0.4j, 2.0]], dtype=torch.cfloat)
+        gain = torch.tensor([1.0, 0.6 * torch.exp(torch.tensor(1.2j)).item()], dtype=torch.cfloat)
+        obj = torch.rand(3, 1, 30, 30, generator=g) + 0.5                  # (slice, z, y, x)
+        L = torch.linalg.cholesky(psi)
+        noise = 1e-3 * (L @ torch.randn(2, 3 * 30 * 30, dtype=torch.cfloat, generator=g)).reshape(2, 3, 1, 30, 30)
+        coils = (gain[:, None, None, None, None] * obj + noise).movedim(0, 1)          # (slice, coil, z, y, x)
+        mask = torch.ones(1, 30, 30, dtype=torch.bool)                     # broadcasts over slices
+        _, w = fixed_weight_combine(coils.movedim(1, -4), psi, mask)      # default coil_dim=-4
+        wo = torch.linalg.solve(psi, gain)
+        cos = abs(torch.vdot(w, wo)) / (torch.linalg.vector_norm(w) * torch.linalg.vector_norm(wo))
+        self.assertGreater(cos.item(), 0.9999)
+        wt = torch.linalg.solve(psi.T, gain)                               # transposed-Psi mistake differs
+        cos_t = abs(torch.vdot(wo, wt)) / (torch.linalg.vector_norm(wo) * torch.linalg.vector_norm(wt))
+        self.assertLess(cos_t.item(), 0.99)
+
+    def test_empty_mask_raises(self):
+        from mritorch.coils import fixed_weight_combine
+        with self.assertRaises(ValueError):
+            fixed_weight_combine(torch.ones(2, 4, 4, dtype=torch.cfloat), torch.eye(2, dtype=torch.cfloat),
+                                 torch.zeros(4, 4, dtype=torch.bool), coil_dim=0)
+
+
 if __name__ == "__main__":
     unittest.main()

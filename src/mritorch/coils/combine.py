@@ -189,3 +189,58 @@ def ci4_combine(
         ref = im.narrow(time_dim, t_ave[0], t_ave[1] - t_ave[0]).mean(dim=time_dim, keepdim=True)
     phase_ref = ref.narrow(echo_dim, 0, 1) if (echo_dim is not None and n_echo > 1) else ref
     return optimal_combine(im, invcov, ref=ref, phase_ref=phase_ref, coil_dim=coil_dim)
+
+
+def fixed_weight_combine(
+        im: torch.Tensor,
+        noise_cov: torch.Tensor,
+        mask: torch.Tensor,
+        coil_dim: int=-4,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Coherent coil combine with one weight vector for the whole image.
+
+    For channels that see the same spatial sensitivity up to a constant
+    complex gain (e.g. a body coil read out through two receive paths), the
+    SNR-optimal linear combine uses constant weights ``w = Psi^-1 g /
+    sqrt(g^H Psi^-1 g)``. The gain vector ``g`` is estimated as the dominant
+    eigenvector of the prewhitened channel covariance over `mask`. The output
+    ``w^H im`` is linear in the data (complex Gaussian noise, Rician
+    magnitude) with unit complex noise variance in the units of `noise_cov`
+    (e.g. k-space samples at the imaging dwell); FFT scaling, windows and
+    interpolation applied to `im` change that scalar, not the weight direction.
+
+    Parameters
+    ----------
+    im : torch.Tensor
+        Complex coil images.
+    noise_cov : torch.Tensor
+        Noise covariance ``Psi`` (coil, coil), on the imaging dwell (see
+        `mritorch.recon.cartesian.imaging_noise_covariance`).
+    mask : torch.Tensor
+        Boolean mask (broadcastable to `im` without the coil axis) of voxels used to estimate ``g``.
+    coil_dim : int, optional
+        Coil axis. Defaults to -4.
+
+    Returns
+    -------
+    (combined, weights)
+        Combined complex image (coil axis removed) and the weight vector ``w`` (coil,).
+    """
+    x = im.movedim(coil_dim, 0)
+    n_coil = x.shape[0]
+    cdt = torch.promote_types(x.dtype, torch.complex64)
+    psi = noise_cov.to(device=x.device, dtype=cdt)
+    m = torch.broadcast_to(mask.to(x.device), x.shape[1:])
+    if not bool(m.any()):
+        raise ValueError("mask selects no voxels")
+    xs = x[:, m]                                                       # (coil, n_mask)
+    chol = torch.linalg.cholesky(psi)
+    z = torch.linalg.solve_triangular(chol, xs, upper=False)           # prewhitened
+    _, vecs = torch.linalg.eigh(z @ z.conj().T)
+    g = chol @ vecs[:, -1]                                             # dominant direction, unwhitened
+    g = g * torch.exp(-1j * torch.angle(g[0]))                         # gauge: first gain real positive
+    pg = torch.linalg.solve(psi, g)
+    w = pg / torch.sqrt(torch.vdot(g, pg).real)
+    combined = torch.tensordot(w.conj(), x.to(cdt), dims=([0], [0]))
+    return combined, w
