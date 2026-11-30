@@ -178,6 +178,10 @@ def cartesian_noise_sigma(
             raise NotImplementedError("phase-oversampling crop with partial Fourier is not supported")
         ny = info.recon_matrix[1]
         ky_acq = torch.ones(ny, dtype=torch.bool)
+    # reconstruct_cartesian mirrors the image about N // 2 (D34), so its k-space (where the window acts) is the
+    # raw k-space mirrored about N // 2: mirror the acquired-line mask the same way (matters for partial Fourier)
+    from mritorch.utils.array import mirror_about_centre
+    ky_acq = mirror_about_centre(ky_acq, dims=(0,))
     w2 = torch.ones(ny, rx, dtype=torch.float64)
     if window is not None:
         params = window_params if window_params is not None else [None, 0.5, 0.5]

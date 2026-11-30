@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from mritorch.data import KSpace
-from mritorch.fft import fftc
+from mritorch.fft import ifftc
 from mritorch.geometry import Geometry
 from mritorch.coils import sos
 
@@ -35,7 +35,7 @@ def _synthetic(n_echo=1, noise_std=1e-3, seed=0):
     echoes = []
     for e in range(n_echo):
         coil = (sens * obj * np.exp(1j * 0.5 * e))[:, None]  # (coil, z, y, x)
-        ks = fftc(coil)
+        ks = ifftc(coil, dim=(-2, -1))  # scanner convention: the image is the forward FFT of k-space (D34)
         ks = ks + noise_std * torch.einsum("ij,j...->i...", A, torch.randn(ks.shape, dtype=torch.cfloat, generator=g))
         echoes.append(ks)
     data = torch.stack(echoes)[None, None, None, :, None, None]  # (slice, set, phase, contrast, rep, avg, ...)

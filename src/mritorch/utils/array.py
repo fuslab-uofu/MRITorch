@@ -21,6 +21,20 @@ from mritorch.fft import fftc, ifftc
 Shape = Sequence[Optional[int]]
 
 
+def mirror_about_centre(x: torch.Tensor, dims: Sequence[int]) -> torch.Tensor:
+    """
+    Mirror about the `fftshift` centre N // 2: index i -> (2 (N // 2) - i) mod N along each of `dims`.
+
+    That is (N - i) mod N for even N and N - 1 - i for odd N. It turns the centred inverse FFT image into the
+    centred forward FFT image (``mirror_about_centre(ifftc(k), d) == fftc(k, d)``), i.e. it switches between the
+    two k-space sign conventions; index N // 2 maps to itself. Its own inverse.
+    """
+    dims = tuple(d % x.ndim for d in dims)
+    out = torch.flip(x, dims=dims)                                     # i -> N - 1 - i
+    even = tuple(d for d in dims if x.shape[d] % 2 == 0)
+    return torch.roll(out, shifts=(1,) * len(even), dims=even) if even else out
+
+
 def _resolve_shape(x: torch.Tensor, shape: Shape) -> tuple[list[int], list[int]]:
     """Return (dims, sizes) for the trailing dims addressed by `shape`."""
     if len(shape) > x.ndim:

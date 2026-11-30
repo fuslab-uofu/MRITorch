@@ -305,3 +305,62 @@ def fov_intersection_mask(image_geom: Geometry, other: Geometry, tol: float=1e-3
     idx = (hom @ torch.linalg.inv(other.affine).T)[..., :3]
     size = torch.tensor(other.matrix, dtype=torch.float64)
     return ((idx >= -0.5 - tol) & (idx <= size - 0.5 + tol)).all(dim=-1)
+
+
+def phase_correlation_shift(
+        ref: torch.Tensor | np.ndarray,
+        img: torch.Tensor | np.ndarray,
+        gradient: bool=False,
+        upsample: int=50,
+        ) -> tuple[tuple[float, float], float]:
+    """
+    Translation between two 2D images on the same grid by phase correlation, to sub-voxel precision.
+
+    Parameters
+    ----------
+    ref, img : torch.Tensor or numpy.ndarray
+        Real ``(y, x)`` images (e.g. magnitudes) on the same grid.
+    gradient : bool, optional
+        Correlate gradient-magnitude images (each scaled by its 99th percentile) instead of intensities, which
+        makes the estimate insensitive to contrast differences between the two images (plan check 4(b)).
+    upsample : int, optional
+        Sub-voxel resolution of the refinement (default 50: 0.02 voxel).
+
+    Returns
+    -------
+    shift : tuple of 2 float
+        ``(dy, dx)`` in voxels such that ``ref(r) ~ img(r - shift)``, i.e. `img` moved by `shift` lines up with
+        `ref`. Refined to 1/`upsample` voxel by evaluating the correlation surface exactly on a fine grid around
+        the integer peak (matrix-multiply DFT; Guizar-Sicairos et al., Opt. Lett. 2008;33:156).
+    peak : float
+        Height of the (Hann-weighted) phase-correlation peak: 1 for identical images up to an integer shift,
+        values near 0 mean no reliable match.
+    """
+    a = np.asarray(ref.detach().cpu() if isinstance(ref, torch.Tensor) else ref, dtype=np.float64)
+    b = np.asarray(img.detach().cpu() if isinstance(img, torch.Tensor) else img, dtype=np.float64)
+    if a.shape != b.shape or a.ndim != 2:
+        raise ValueError(f"need two 2D images of the same shape, got {a.shape} and {b.shape}")
+    if gradient:
+        def grad(x):
+            gy, gx = np.gradient(x / max(float(np.percentile(np.abs(x), 99)), 1e-30))
+            return np.hypot(gy, gx)
+        a, b = grad(a), grad(b)
+    cross = np.fft.fft2(a) * np.conj(np.fft.fft2(b))
+    cross = cross / np.maximum(np.abs(cross), 1e-30)                  # phase correlation (whitened)
+    # Hann low-pass on the whitened spectrum: high frequencies carry the least reliable sub-voxel phase
+    # (sampled edges); without it the estimate is biased by up to ~0.1 voxel
+    wy, wx = (np.hanning(m + 1)[:-1] for m in cross.shape)
+    weight = np.outer(wy, wx)
+    cross = cross * np.fft.ifftshift(weight) / weight.mean()          # peak 1 for identical images
+    c = np.real(np.fft.ifft2(cross))
+    p = np.array(np.unravel_index(int(np.argmax(c)), c.shape), dtype=np.float64)
+    n = np.array(c.shape)
+    p[p > n / 2] -= n[p > n / 2]                                       # signed integer peak
+    # correlation at fine offsets around the peak: c(r) = (1/N) sum_k R(k) exp(+2 pi i k.r / N)
+    fine = np.arange(-1.5, 1.5 + 1e-9, 1.0 / upsample)
+    ky, kx = (np.fft.fftfreq(m) * m for m in c.shape)
+    ey = np.exp(2j * np.pi * np.outer(p[0] + fine, ky) / c.shape[0])   # (fine_y, Ny)
+    ex = np.exp(2j * np.pi * np.outer(kx, p[1] + fine) / c.shape[1])   # (Nx, fine_x)
+    local = np.real(ey @ cross @ ex) / cross.size
+    iy, ix = np.unravel_index(int(np.argmax(local)), local.shape)
+    return (float(p[0] + fine[iy]), float(p[1] + fine[ix])), float(local.max())

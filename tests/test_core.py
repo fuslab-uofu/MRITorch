@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from mritorch.fft import fftc, ifftc
-from mritorch.utils.array import resize_center, pad_to_size, crop_to_size, zfi_to_size
+from mritorch.utils.array import resize_center, pad_to_size, crop_to_size, zfi_to_size, mirror_about_centre
 from mritorch import filters
 
 
@@ -68,6 +68,23 @@ class TestArray(unittest.TestCase):
         self.assertTrue(torch.allclose(zfi_to_size(x, (16, 12)), torch.full((16, 12), 2.0 + 1j), atol=_atol))
         legacy = zfi_to_size(x, (16, 16), preserve_intensity=False)
         self.assertTrue(torch.allclose(legacy, torch.full((16, 16), (2.0 + 1j) / 4), atol=_atol))
+
+
+class TestMirrorAboutCentre(unittest.TestCase):
+    def test_index_map_and_forward_fft_identity(self):
+        x = torch.arange(6.0)
+        self.assertEqual(mirror_about_centre(x, dims=(-1,)).tolist(), [0.0, 5.0, 4.0, 3.0, 2.0, 1.0])  # i -> (6 - i) % 6
+        # odd N: the fftshift centre N // 2 = 2 maps to itself, i -> (2 * (N // 2) - i) % N = N - 1 - i
+        self.assertEqual(mirror_about_centre(torch.arange(5.0), dims=(-1,)).tolist(), [4.0, 3.0, 2.0, 1.0, 0.0])
+        g = torch.Generator().manual_seed(0)
+        k = torch.randn(3, 8, 10, dtype=torch.complex128, generator=g)
+        # the centred forward FFT is the centred inverse FFT mirrored about N // 2
+        self.assertTrue(torch.allclose(mirror_about_centre(ifftc(k, dim=(-2, -1)), dims=(-2, -1)),
+                                       fftc(k, dim=(-2, -1)), atol=1e-12))
+        self.assertTrue(torch.equal(mirror_about_centre(mirror_about_centre(k, (-2, -1)), (-2, -1)), k))   # involution
+        k_odd = torch.randn(2, 7, 9, dtype=torch.complex128, generator=g)                   # odd sizes
+        self.assertTrue(torch.allclose(mirror_about_centre(ifftc(k_odd, dim=(-2, -1)), dims=(-2, -1)),
+                                       fftc(k_odd, dim=(-2, -1)), atol=1e-12))
 
 
 class TestFilters(unittest.TestCase):

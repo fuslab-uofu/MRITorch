@@ -1,4 +1,5 @@
 import unittest
+import numpy as np
 
 import torch
 
@@ -154,6 +155,34 @@ class TestMpmeGeometry(unittest.TestCase):
                 "phase_dir": (0.0, 1.0, 0.0), "slice_dir": (0.0, 0.0, 1.0)}
         with self.assertWarns(UserWarning):
             Geometry.from_mpme_header(head, fov=(256.0, 256.0, 256.0), matrix=(160, 160, 160))
+
+
+
+class TestPhaseCorrelationShift(unittest.TestCase):
+    """Translation between two images of the same grid (plan check 4(b), D34 scanner-orientation check)."""
+
+    def _blob(self, dy, dx, n=96):
+        y, x = torch.meshgrid(torch.arange(n, dtype=torch.float64), torch.arange(n, dtype=torch.float64),
+                              indexing="ij")
+        img = torch.zeros(n, n, dtype=torch.float64)
+        for cy, cx, r in ((40, 50, 14), (60, 30, 8), (30, 25, 5)):           # asymmetric pattern
+            img = img + 1.0 / (1 + torch.exp(((y - cy - dy) ** 2 + (x - cx - dx) ** 2).sqrt() - r))
+        return img
+
+    def test_recovers_subvoxel_shift(self):
+        from mritorch.geometry import phase_correlation_shift
+        ref = self._blob(0.0, 0.0)
+        for dy, dx in ((0.0, 0.0), (1.0, -2.0), (0.3, -0.6), (-3.5, 2.25)):
+            shift, peak = phase_correlation_shift(ref, self._blob(dy, dx))
+            self.assertLess(float(np.abs(np.asarray(shift) - (-dy, -dx)).max()), 0.05, (dy, dx, shift))
+            self.assertGreater(peak, 0.1)
+
+    def test_gradient_option_is_contrast_robust(self):
+        from mritorch.geometry import phase_correlation_shift
+        ref = self._blob(0.0, 0.0)
+        inverted = 2.0 - 1.5 * self._blob(1.0, 2.0)                              # contrast reversed, shifted
+        shift, _ = phase_correlation_shift(ref, inverted, gradient=True)
+        self.assertLess(float(np.abs(np.asarray(shift) - (-1.0, -2.0)).max()), 0.05, shift)
 
 
 if __name__ == "__main__":

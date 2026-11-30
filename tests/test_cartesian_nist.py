@@ -5,6 +5,7 @@ import torch
 
 from mritorch.data import KSpace
 from mritorch.fft import fftc, ifftc
+from mritorch.utils.array import mirror_about_centre
 from mritorch.geometry import Geometry
 
 try:
@@ -75,7 +76,7 @@ class TestCartesianNist(unittest.TestCase):
         data, noise, _ = _noise_ks(n_echo=1, v_img=1.0)
         ks = _ks(data, noise, noise_dt=1.0)
         out = reconstruct_cartesian(ks, combine="ci4")
-        full = ifftc(data, dim=(-3, -2, -1))
+        full = mirror_about_centre(ifftc(data, dim=(-3, -2, -1)), dims=(-2, -1))      # scanner orientation (D34)
         ref = crop_to_size(virtual_coil_combine(full, imaging_noise_covariance(ks), coil_dim=6), (1, 16, 16))
         self.assertTrue(torch.allclose(out.data, ref, atol=1e-5))
 
@@ -122,7 +123,7 @@ class TestCartesianNist(unittest.TestCase):
         out = reconstruct_cartesian(ks, combine="ci4", window="tukey", window_params=[None, 1.0, 1.0],
                                     window_before_combine=True)
         # manual: image, crop readout, window each coil, then CI4 with the dwell-scaled covariance
-        im = ifftc(data, dim=(-3, -2, -1))[..., 8:24]
+        im = mirror_about_centre(ifftc(data, dim=(-3, -2, -1)), dims=(-2, -1))[..., 8:24]
         im = ifftc(apply_window(fftc(im), "tukey", [None, 1.0, 1.0]))
         ref = ci4_combine(im, imaging_noise_covariance(ks), coil_dim=6, echo_dim=3, time_dim=4)
         self.assertTrue(torch.allclose(out.data, ref, atol=1e-5))

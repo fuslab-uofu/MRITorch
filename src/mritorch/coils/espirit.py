@@ -113,7 +113,9 @@ def espirit_maps(
     Parameters
     ----------
     ksp : torch.Tensor
-        ``(coil, *spatial)`` centered k-space.
+        ``(coil, *spatial)`` centered k-space. The maps are in the orientation of ``ifftc(ksp)``; for maps that
+        match `reconstruct_cartesian` images (mirrored about N // 2, scanner convention) pass the k-space of
+        those images (``fftc(image)``), as `reconstruct_cartesian` itself does.
     calib_size, kernel_size : int or sequence of int
         Calibration region and kernel size (BART ``-r`` and ``-k``).
     threshold : float

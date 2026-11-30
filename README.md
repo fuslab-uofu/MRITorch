@@ -87,6 +87,14 @@ Check that MRITorch finds it (restart any open Jupyter or VS Code kernels first)
 python -c "import subprocess; from mritorch.io.convert import find_converter; subprocess.run([find_converter(), '--version'], check=True)"
 ```
 
+Image orientation follows the scanner: `reconstruct_cartesian` images are
+arranged so their `y`/`x` axes run along the acquisition `phase_dir`/`read_dir`,
+checked against the scanner's own DICOM reconstruction of the same raw data
+(`tests/test_cartesian_orientation.py`, Siemens Vida XA50, 2D). Siemens DICOM
+positions are measured from the landmark, raw-data positions from the current
+table position; read DICOM with `read_enhanced_mr(..., reference="raw")` to put
+it in the frame of the converted raw data.
+
 ## Setting up a general reconstruction environment
 
 These steps give you a [uv](https://docs.astral.sh/uv/) environment with

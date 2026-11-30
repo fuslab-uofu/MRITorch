@@ -14,7 +14,7 @@ import torch
 from mritorch.data import KSpace, Image, LOOP_DIMS
 from mritorch.fft import ifftc, fftc
 from mritorch.filters import apply_window
-from mritorch.utils.array import crop_to_size, resize_center
+from mritorch.utils.array import crop_to_size, mirror_about_centre, resize_center
 from mritorch.coils import noise_covariance, sos, ci4_combine, optimal_combine, espirit_maps, sense_combine
 from mritorch.recon.corrections import drift_correction
 from mritorch.io.header import encoding_info
@@ -37,11 +37,24 @@ def reconstruct_cartesian(
     """
     Reconstruct fully sampled (or zero-filled) Cartesian k-space.
 
-    Steps: optional drift correction, inverse FFT over (kz, ky, kx), coil
-    combine, crop to the recon matrix (removes readout oversampling; MATLAB
+    Steps: optional drift correction, inverse FFT over (kz, ky, kx), in-plane
+    orientation correction (see below), coil combine, crop to the recon matrix (removes readout oversampling; MATLAB
     order), optional k-space window (after the combine by default, as MATLAB
     does), optional zero-filled interpolation. With combine 'none'/'espirit'
     or `window_before_combine` the crop (and window) come before the combine.
+
+    Orientation: with the ISMRMRD/Siemens k-space convention the inverse FFT
+    gives an image whose y and x run opposite to the acquisition
+    ``phase_dir``/``read_dir`` (a 180 degree in-plane rotation; the readout
+    and phase reversal that `Geometry.from_mpme_header` encodes for MPME). The
+    image is therefore mirrored about index N // 2 (`mirror_about_centre`)
+    along y and x right after the transform, on the full encoded grid
+    (identical to a forward FFT, as the MATLAB reconstruction uses), so the
+    arrays run along the geometry's directions. Verified against the scanner's own DICOM images
+    (tests/test_cartesian_orientation.py) for 2D head-first-supine Siemens
+    scans in sagittal, coronal and axial orientation. The slice/partition axis
+    is left as is; 3D data and recorded patient positions other than HFS warn
+    (not validated).
 
     Parameters
     ----------
@@ -102,7 +115,8 @@ def reconstruct_cartesian(
             data, time_dim=ks.dim("repetition"),
             average_dims=(ks.dim("kx"), ks.dim("kz"), coil_dim), n_baseline=drift_baseline)
 
-    im = ifftc(data, dim=(-3, -2, -1))
+    _warn_unvalidated_orientation(ks)
+    im = mirror_about_centre(ifftc(data, dim=(-3, -2, -1)), dims=(-2, -1))      # scanner orientation (D34)
 
     if combine in ("ci4", "optimal") and ks.noise is None:
         raise ValueError(f"combine={combine!r} needs a noise scan (KSpace.noise is None); "
@@ -211,6 +225,21 @@ def sort_slices(image: Image) -> Image:
     meta = {**image.meta, "slice_order": order}
     return Image(data=data, geometry=geometry.get(0), dims=image.dims, header=image.header,
                  slice_geometry=geometry, meta=meta)
+
+
+def _warn_unvalidated_orientation(ks: KSpace) -> None:
+    """The image orientation (D34) is validated for 2D head-first-supine data only."""
+    import warnings
+    if ks.data.shape[ks.dim("kz")] > 1:
+        warnings.warn("reconstruct_cartesian: 3D data; the orientation of the partition axis has not been validated "
+                      "against scanner images", stacklevel=3)
+    info = getattr(ks.header, "measurementInformation", None) if ks.header is not None else None
+    pp = getattr(info, "patientPosition", None) if info is not None else None
+    if pp is not None:
+        pp = pp.name if hasattr(pp, "name") else str(pp)
+        if pp != "HFS":
+            warnings.warn(f"reconstruct_cartesian: patient position {pp}; the image orientation is validated for HFS "
+                          "only", stacklevel=3)
 
 
 def _espirit_combine(im: torch.Tensor, ks: KSpace, options: dict) -> torch.Tensor:

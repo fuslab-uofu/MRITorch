@@ -70,7 +70,7 @@ class TestEndToEndRecon(unittest.TestCase):
 
     def _ks(self, seed=0):
         from mritorch.data import KSpace
-        from mritorch.fft import fftc
+        from mritorch.fft import ifftc
         from mritorch.geometry import Geometry
         from mritorch.io import make_header
         g = torch.Generator().manual_seed(seed)
@@ -83,7 +83,8 @@ class TestEndToEndRecon(unittest.TestCase):
         A = (torch.eye(nc, dtype=torch.complex128) + 0.2 * torch.randn(nc, nc, dtype=torch.complex128, generator=g))
         decay = 3.0 * torch.exp(-te / 60.0)                                     # late echoes below the floor
         img = sens[None] * obj * decay[:, None, None, None]                     # (echo, coil, y, x)
-        k = fftc(img[:, :, None].to(torch.complex64), dim=(-3, -2, -1)).to(torch.complex128)   # (echo, coil, 1, y, x)
+        # scanner convention (D34): the image is the forward FFT of k-space
+        k = ifftc(img[:, :, None].to(torch.complex64), dim=(-2, -1)).to(torch.complex128)    # (echo, coil, 1, y, x)
         shape = (ns, 1, 1, ne, 1, 1, nc, 1, ny, nx * os_)
         w = torch.randn(ns, ne, ny, nx * os_, nc, dtype=torch.complex128, generator=g)
         noise = (w @ A.T).permute(0, 1, 4, 2, 3).reshape(shape)                 # coil-correlated: n = A w
