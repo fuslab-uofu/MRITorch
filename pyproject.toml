@@ -35,7 +35,8 @@ Homepage = "https://github.com/fuslab-uofu/MRITorch"
 ismrmrd = ["ismrmrd >= 1.15", "h5py >= 3.16"]
 nifti = ["nibabel >= 5.4"]
 mat = ["scipy >= 1.17", "h5py >= 3.16"]
-all = ["mritorch[ismrmrd,nifti,mat]"]
+dicom = ["pydicom >= 3.0.2"]
+all = ["mritorch[ismrmrd,nifti,mat,dicom]"]
 
 [dependency-groups]
 # `uv sync` installs this group by default; mritorch[all] pulls in every

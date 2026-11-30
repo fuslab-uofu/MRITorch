@@ -18,6 +18,7 @@ Optional features are installed as extras, e.g. `pip install "mritorch[ismrmrd,n
 | `ismrmrd` | Reading and writing ISMRMRD HDF5 k-space and images (`mritorch.io`) | ismrmrd, h5py |
 | `nifti`   | NIfTI export (`mritorch.io.to_nifti`)                    | nibabel           |
 | `mat`     | MATLAB `.mat` loading (`mritorch.io.load_mat`)            | scipy, h5py       |
+| `dicom`   | Enhanced MR DICOM and Siemens tfl B1 maps (`mritorch.io.read_enhanced_mr`, `read_tfl_b1`) | pydicom |
 | `all`     | All of the above                                          |                   |
 
 Everything else (FFTs, coil combination, ESPIRiT/SENSE, Cartesian and radial
