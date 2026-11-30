@@ -67,6 +67,41 @@ class TestGeometry(unittest.TestCase):
         self.assertTrue(torch.all(out[2] == 1))
         self.assertTrue(torch.all(out[0] == 0))
 
+    def test_resample_fill_value_outside_fov(self):
+        src = _geom()
+        tgt = _geom(position=(25.0, -5.0, 3.0))  # shifted 1.5 voxels in +x
+        im = torch.arange(8, dtype=torch.float32).expand(4, 6, 8).clone()
+        out = resample(im, src, tgt, fill_value=float("nan"))
+        # target x index i samples source index i + 1.5; source FOV spans [-0.5, 7.5]
+        self.assertTrue(torch.allclose(out[..., :6], im[..., :6] + 1.5))
+        self.assertTrue(torch.allclose(out[..., 6], torch.tensor(7.0)))     # inside the FOV edge: edge value
+        self.assertTrue(torch.isnan(out[..., 7]).all())                     # outside the FOV
+        self.assertTrue(torch.equal(torch.isnan(out), ~fov_intersection_mask(tgt, src)))
+
+    def test_resample_fill_value_rotated_3d_nearest(self):
+        src = _geom()
+        tgt = Geometry(position=(15.0, -5.0, 3.0), read_dir=(0.0, 1.0, 0.0), phase_dir=(-1.0, 0.0, 0.0),
+                       slice_dir=(0.0, 0.0, 1.0), fov=(60.0, 80.0, 20.0), matrix=(6, 8, 4))   # 90 deg, offset 0.5 vox
+        im = torch.randn(4, 6, 8)
+        for mode in ("bilinear", "nearest"):
+            out = resample(im, src, tgt, mode=mode, fill_value=-1.0)
+            outside = ~fov_intersection_mask(tgt, src)
+            self.assertTrue(outside.any() and (~outside).any())
+            self.assertTrue(torch.all(out[outside] == -1.0), mode)
+            self.assertTrue(torch.allclose(out[~outside], resample(im, src, tgt, mode=mode, padding_mode="border")[~outside]))
+        # nearest: an in-FOV target voxel takes the value of the source voxel holding its centre
+        ijk = torch.linalg.solve(src.affine, tgt.affine @ torch.tensor([2.0, 3.0, 1.0, 1.0], dtype=torch.float64))[:3]
+        ix, iy, iz = [int(torch.round(v)) for v in ijk]
+        out = resample(im, src, tgt, mode="nearest", fill_value=float("nan"))
+        self.assertEqual(float(out[1, 3, 2]), float(im[iz, iy, ix]))
+
+    def test_resample_fill_value_2d_slice_and_complex(self):
+        src = _geom(matrix=(8, 6, 1), fov=(80.0, 60.0, 5.0))
+        tgt = _geom(matrix=(8, 6, 4), fov=(80.0, 60.0, 20.0))
+        out = resample(torch.ones(1, 6, 8, dtype=torch.cfloat) * 2j, src, tgt, fill_value=float("nan"))
+        self.assertTrue(torch.all(out[2] == 2j))
+        self.assertTrue(torch.isnan(out[0].real).all() and torch.isnan(out[0].imag).all())
+
     def test_fov_intersection(self):
         a = _geom()
         b = _geom(position=(40.0, -5.0, 3.0))  # shifted 3 voxels in +x

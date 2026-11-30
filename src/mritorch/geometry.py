@@ -236,6 +236,7 @@ def resample(
         target: Geometry,
         mode: str="bilinear",
         padding_mode: str="zeros",
+        fill_value: Optional[float]=None,
         ) -> torch.Tensor:
     """
     Resample an image from one grid onto another.
@@ -254,6 +255,14 @@ def resample(
         'bilinear' (trilinear in 3D) or 'nearest'. Defaults to 'bilinear'.
     padding_mode : str, optional
         Passed to `torch.nn.functional.grid_sample`. Defaults to 'zeros'.
+    fill_value : float, optional
+        If given (e.g. NaN), target voxels outside the source FOV (more than
+        half a voxel beyond the outer voxel centres, as `fov_intersection_mask`)
+        get this value, and those within the FOV but beyond the outer centres
+        get the edge value (border padding; `padding_mode` is ignored).
+        Defaults to None (`padding_mode` decides). NaN inside the source
+        spreads to every target voxel whose interpolation stencil touches
+        it (linear mode), e.g. about one voxel around a masked map's edge.
 
     Returns
     -------
@@ -262,8 +271,8 @@ def resample(
     """
     if torch.is_complex(image):
         return torch.complex(
-            resample(image.real, source, target, mode, padding_mode),
-            resample(image.imag, source, target, mode, padding_mode))
+            resample(image.real, source, target, mode, padding_mode, fill_value),
+            resample(image.imag, source, target, mode, padding_mode, fill_value))
 
     lead = image.shape[:-3]
     vol = image.reshape(1, -1, *image.shape[-3:])  # (1, C, z, y, x)
@@ -282,8 +291,14 @@ def resample(
     denom = torch.clamp(size - 1, min=1)
     grid = (2 * idx[..., :3] / denom - 1).to(dtype=image.dtype, device=image.device)[None]
 
-    out = F.grid_sample(vol, grid, mode=mode, padding_mode=padding_mode, align_corners=True)
+    pad = "border" if fill_value is not None else padding_mode
+    out = F.grid_sample(vol, grid, mode=mode, padding_mode=pad, align_corners=True)
     out = out.reshape(*lead, nz, ny, nx)
+
+    if fill_value is not None:
+        tol = 1e-3
+        inside = ((idx[..., :3] >= -0.5 - tol) & (idx[..., :3] <= size - 0.5 + tol)).all(dim=-1)
+        return out.masked_fill(~inside.to(out.device), fill_value)
 
     # grid_sample maps every point onto a singleton axis; keep only target
     # voxels within half a voxel of it (e.g. a 2D slice resampled into 3D)
