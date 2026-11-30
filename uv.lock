@@ -377,6 +377,9 @@ mat = [
 nifti = [
     { name = "nibabel" },
 ]
+phantom = [
+    { name = "scipy" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -390,17 +393,18 @@ requires-dist = [
     { name = "h5py", marker = "extra == 'ismrmrd'", specifier = ">=3.16" },
     { name = "h5py", marker = "extra == 'mat'", specifier = ">=3.16" },
     { name = "ismrmrd", marker = "extra == 'ismrmrd'", specifier = ">=1.15" },
-    { name = "mritorch", extras = ["ismrmrd", "nifti", "mat", "dicom"], marker = "extra == 'all'" },
+    { name = "mritorch", extras = ["ismrmrd", "nifti", "mat", "dicom", "phantom"], marker = "extra == 'all'" },
     { name = "nibabel", marker = "extra == 'nifti'", specifier = ">=5.4" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "numpy", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = "<2" },
     { name = "pydicom", marker = "extra == 'dicom'", specifier = ">=3.0.2" },
     { name = "scipy", marker = "extra == 'mat'", specifier = ">=1.17" },
+    { name = "scipy", marker = "extra == 'phantom'", specifier = ">=1.17" },
     { name = "torch", marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'", specifier = ">=2.3" },
     { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'", specifier = ">=2.2" },
     { name = "torchkbnufft", specifier = ">=1.5" },
 ]
-provides-extras = ["ismrmrd", "nifti", "mat", "dicom", "all"]
+provides-extras = ["ismrmrd", "nifti", "mat", "dicom", "phantom", "all"]
 
 [package.metadata.requires-dev]
 dev = [
