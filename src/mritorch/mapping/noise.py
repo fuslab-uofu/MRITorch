@@ -146,7 +146,10 @@ def cartesian_noise_sigma(
     Noise sigma (per real component) of a 'ci4'/'optimal' `reconstruct_cartesian` image.
 
     The combine prewhitens with the noise covariance rescaled to the imaging
-    dwell (`imaging_noise_covariance`), so before windowing every coil voxel
+    dwell and corrected for the receiver noise bandwidth
+    (`imaging_noise_covariance`, default ``noise_bandwidth_correction=True``;
+    without the correction the prewhitened noise variance is larger by
+    1/relativeReceiverNoiseBandwidth), so before windowing every coil voxel
     has complex noise variance equal to the fraction of acquired k-space
     samples (orthonormal FFT; zero-filled partial-Fourier lines carry no
     noise). A per-coil window ``w`` scales this to

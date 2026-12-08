@@ -187,21 +187,46 @@ def reconstruct_cartesian(
     )
 
 
-def imaging_noise_covariance(ks: KSpace) -> torch.Tensor:
+def relative_noise_bandwidth(header) -> Optional[float]:
+    """``acquisitionSystemInformation.relativeReceiverNoiseBandwidth`` of an ISMRMRD header, or None if absent."""
+    info = getattr(header, "acquisitionSystemInformation", None) if header is not None else None
+    value = getattr(info, "relativeReceiverNoiseBandwidth", None) if info is not None else None
+    return float(value) if value else None
+
+
+def imaging_noise_covariance(ks: KSpace, noise_bandwidth_correction: bool=True) -> torch.Tensor:
     """
-    Coil noise covariance of the imaging readout.
+    Coil noise covariance per k-space sample of the imaging readout.
 
     The noise scan's covariance (`noise_covariance`), rescaled from its dwell
     time to the imaging dwell time: thermal noise variance is proportional to
     the bandwidth, ``1 / dwell``. Siemens noise-adjust scans often use another
     dwell (e.g. 5 us vs 1.6-20 us for imaging). Unscaled if either dwell is
     unknown.
+
+    With `noise_bandwidth_correction` (default), the covariance is also divided
+    by the header's ``relativeReceiverNoiseBandwidth`` (rRNB): the noise scan
+    covers the receiver's whole band including the anti-aliasing roll-off,
+    whose mean noise power is rRNB times the passband level, while imaging
+    voxels lie in the passband (Gadgetron ``NoiseAdjustGadget`` convention).
+    This shrinks prewhitened images by ``sqrt(rRNB)`` (e.g. x0.89 for 0.793)
+    relative to the noise sigma of `mritorch.mapping.noise.cartesian_noise_sigma`.
+    If the header has no rRNB, a warning is issued and no correction is applied.
+    ``noise_bandwidth_correction=False`` gives the dwell-only scaling.
     """
     if ks.noise is None:
         raise ValueError("KSpace has no noise scan")
     cov = noise_covariance(ks.noise)
     if ks.noise_sample_time_us and ks.sample_time_us:
         cov = cov * (float(ks.noise_sample_time_us) / float(ks.sample_time_us))
+    if noise_bandwidth_correction:
+        rrnb = relative_noise_bandwidth(ks.header)
+        if rrnb is None:
+            import warnings
+            warnings.warn("imaging_noise_covariance: header has no relativeReceiverNoiseBandwidth; no noise-bandwidth "
+                          "correction applied", stacklevel=2)
+        else:
+            cov = cov / rrnb
     return cov
 
 
