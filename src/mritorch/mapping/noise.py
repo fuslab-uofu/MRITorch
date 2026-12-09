@@ -141,9 +141,11 @@ def cartesian_noise_sigma(
         *,
         window_before_combine: bool,
         crop_phase_oversampling: bool=True,
+        combine: str="ci4",
+        crop_readout_oversampling: bool=True,
         ) -> float:
     """
-    Noise sigma (per real component) of a 'ci4'/'optimal' `reconstruct_cartesian` image.
+    Noise sigma (per real component) of a 'ci4'/'optimal'/'linear' `reconstruct_cartesian` image.
 
     The combine prewhitens with the noise covariance rescaled to the imaging
     dwell and corrected for the receiver noise bandwidth
@@ -157,24 +159,38 @@ def cartesian_noise_sigma(
     self-referenced combine then gives non-central chi magnitudes (2 x coils
     degrees of freedom) with ``sigma = sqrt(variance / 2)``.
 
-    Parameters mirror `reconstruct_cartesian`. A window applied after the
-    combine (``window_before_combine=False``) breaks the non-central chi model
-    (it keeps the noise-floor mean but shrinks its variance) and is rejected.
+    For ``combine='linear'`` (SNR units) the output is complex Gaussian with the
+    same variance, so the magnitude is Rician (non-central chi with 2 degrees of
+    freedom) with this sigma; a window after the combine scales it the same way
+    (exactly for spatially constant weights, approximately for the smooth
+    weights of fixed maps) and is allowed. In ``'rho'`` units the sigma map is
+    this value times ``meta['linear']['sigma_rho']``.
+
+    The sigma assumes the default bandwidth-corrected covariance
+    (``noise_bandwidth_correction=True``) and a flat noise level across the grid;
+    with ``crop_readout_oversampling=False`` the kept readout margins lie in the
+    receiver's anti-aliasing roll-off, where the noise is lower.
+
+    Parameters mirror `reconstruct_cartesian`. For the self-referenced combines
+    ('ci4', 'optimal'), a window applied after the combine
+    (``window_before_combine=False``) breaks the non-central chi model (it keeps
+    the noise-floor mean but shrinks its variance) and is rejected.
     """
     from mritorch.filters import separable_window
     from mritorch.io.header import encoding_info
-    if window is not None and not window_before_combine:
+    if window is not None and not window_before_combine and combine != "linear":
         raise ValueError("a window after the coil combine does not give non-central chi noise; "
                          "use window_before_combine=True")
     data = ks.data
     ny_enc, nx_enc = data.shape[-2], data.shape[-1]
-    nonzero = data.abs().amax(dim=tuple(range(data.ndim - 3))) > 0             # (kz, ky, kx)
+    from mritorch.utils.array import acquired_mask
+    nonzero = acquired_mask(data)                                              # (kz, ky, kx)
     ky_acq = nonzero.any(dim=(0, 2))
     kx_acq = nonzero.any(dim=(0, 1))
     if not bool(kx_acq.all()):
         raise NotImplementedError("readout zero-fill (asymmetric echo) is not supported")
     info = encoding_info(ks.header) if ks.header is not None else None
-    rx = info.recon_matrix[0] if info is not None else nx_enc
+    rx = info.recon_matrix[0] if (info is not None and crop_readout_oversampling) else nx_enc
     ny = ny_enc
     if info is not None and crop_phase_oversampling and info.recon_matrix[1] < ny_enc:
         if not bool(ky_acq.all()):

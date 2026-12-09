@@ -21,6 +21,11 @@ from mritorch.fft import fftc, ifftc
 Shape = Sequence[Optional[int]]
 
 
+def acquired_mask(data: torch.Tensor) -> torch.Tensor:
+    """``(kz, ky, kx)`` mask of k-space samples acquired (non-zero) in any loop/coil index of `data`."""
+    return data.abs().amax(dim=tuple(range(data.ndim - 3))) > 0
+
+
 def mirror_about_centre(x: torch.Tensor, dims: Sequence[int]) -> torch.Tensor:
     """
     Mirror about the `fftshift` centre N // 2: index i -> (2 (N // 2) - i) mod N along each of `dims`.

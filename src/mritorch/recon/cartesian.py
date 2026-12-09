@@ -14,12 +14,13 @@ import torch
 from mritorch.data import KSpace, Image, LOOP_DIMS
 from mritorch.fft import ifftc, fftc
 from mritorch.filters import apply_window
-from mritorch.utils.array import crop_to_size, mirror_about_centre, resize_center
+from mritorch.utils.array import acquired_mask, crop_to_size, mirror_about_centre, resize_center
 from mritorch.coils import noise_covariance, sos, ci4_combine, optimal_combine, espirit_maps, sense_combine
+from mritorch.coils import apply_gauge, espirit_sensitivities, linear_combine, vc_sensitivities
 from mritorch.recon.corrections import drift_correction
 from mritorch.io.header import encoding_info
 
-Combine = Literal["ci4", "optimal", "sos", "espirit", "none"]
+Combine = Literal["ci4", "optimal", "sos", "espirit", "linear", "none"]
 
 
 def reconstruct_cartesian(
@@ -33,6 +34,9 @@ def reconstruct_cartesian(
         espirit: Optional[dict]=None,
         crop_phase_oversampling: bool=True,
         window_before_combine: bool=False,
+        linear: Optional[dict]=None,
+        crop_readout_oversampling: bool=True,
+        noise_bandwidth_correction: bool=True,
         ) -> Image:
     """
     Reconstruct fully sampled (or zero-filled) Cartesian k-space.
@@ -60,7 +64,7 @@ def reconstruct_cartesian(
     ----------
     ks : KSpace
         K-space in `KSPACE_DIMS` layout, from `mritorch.io.read_kspace`.
-    combine : {'ci4', 'optimal', 'sos', 'espirit', 'none'}, optional
+    combine : {'ci4', 'optimal', 'sos', 'espirit', 'linear', 'none'}, optional
         Coil combination. 'ci4' reproduces `CreateImg4` mode 3 (contrast is
         the echo axis, repetition the dynamic axis); 'optimal' uses each
         image as its own reference; 'espirit' estimates ESPIRiT maps from the
@@ -68,10 +72,13 @@ def reconstruct_cartesian(
         of the MPME reconstruction by default, see `espirit`) and combines with
         `sense_combine` (as BART ``pics`` does for fully sampled data); the
         combination acts on the image cropped to the recon matrix; 'none' keeps
-        the coil axis. 'ci4' and 'optimal' fall back to 'sos' when there is no
-        noise scan. Defaults to 'ci4'.
+        the coil axis. 'linear' combines with fixed sensitivity maps
+        (`mritorch.coils.linear_combine`, output linear in the data, complex Gaussian noise; options in `linear`).
+        'ci4', 'optimal' and 'linear' need a noise scan. Defaults to 'ci4'.
     t_ave : tuple of int, optional
-        Half-open range of repetitions used as the 'ci4' reference.
+        Half-open range of repetitions used as the 'ci4' reference and, for 'linear', averaged as the
+        reference the maps are estimated from (baseline frames of dynamic data). The default ``(0, 1)`` uses
+        the first repetition only.
     drift_baseline : int, optional
         If > 0, apply `drift_correction` over repetitions with this many
         baseline dynamics.
@@ -91,6 +98,32 @@ def reconstruct_cartesian(
         Crop y to the recon matrix (default). False keeps every encoded
         phase-encode line, as MATLAB ``crop_to_size(im, [lBaseResolution,
         lPhaseEncodingLines])`` does; the geometry's y FOV grows accordingly.
+    linear : dict, optional
+        Options of ``combine='linear'``. The maps are estimated once, from the unwindowed, readout-oversampled
+        image of the first set/phase/contrast/average and the mean of repetitions ``t_ave`` of each slice
+        (echo 1 for multi-echo data, the baseline frames for dynamic data), then applied to every image:
+
+        - ``units`` (required): ``"snr"`` or ``"rho"`` (see `linear_combine`).
+        - ``estimator``: ``"vc"`` (`vc_sensitivities`) or ``"espirit"`` (`espirit_sensitivities`); required
+          unless ``maps`` is given.
+        - ``maps``: sensitivity maps on the encoded (readout-oversampled) grid, broadcastable to the coil images
+          (e.g. ``(coil, z, y, x)``), instead of estimating them.
+        - ``gauge``: ``"a"``, ``"b"``, ``"c"`` (default, provisional) or None (no rotation), see `apply_gauge`.
+        - ``widths_mm``: (phase-removal, product) smoothing widths in mm; required for ``"vc"`` and gauge ``"a"``.
+        - ``espirit``: options for `espirit_sensitivities` (crop defaults to 0).
+        - ``voxel_size``: (dy, dx) in mm; defaults to the encoded FOV / encoded matrix.
+        - ``noise_var_scale``: image noise variance relative to the covariance, for the gauge's object mask;
+          defaults to the acquired fraction of k-space.
+
+        The combine runs on the readout-oversampled grid before the crop, or after the crop (maps cropped too) with
+        `window_before_combine`. ``meta['linear']`` holds ``units``, ``scale`` = ``sqrt(b^H Psi^-1 b)`` and
+        ``sigma_rho`` = ``1 / scale`` on the recon grid (before any `matrix` interpolation).
+    crop_readout_oversampling : bool, optional
+        Crop x to the recon matrix (default). False keeps the readout oversampling; the geometry's x FOV grows.
+    noise_bandwidth_correction : bool, optional
+        Passed to `imaging_noise_covariance` for 'ci4', 'optimal' and 'linear' (default True). The sigma of
+        `mritorch.mapping.noise.cartesian_noise_sigma` assumes True; with False the prewhitened noise variance is
+        larger by ``1 / relativeReceiverNoiseBandwidth``.
     window_before_combine : bool, optional
         Apply `window` to each coil image before the combine instead of after
         it (the coil images are then cropped before the combine too, which
@@ -118,10 +151,10 @@ def reconstruct_cartesian(
     _warn_unvalidated_orientation(ks)
     im = mirror_about_centre(ifftc(data, dim=(-3, -2, -1)), dims=(-2, -1))      # scanner orientation (D34)
 
-    if combine in ("ci4", "optimal") and ks.noise is None:
+    if combine in ("ci4", "optimal", "linear") and ks.noise is None:
         raise ValueError(f"combine={combine!r} needs a noise scan (KSpace.noise is None); "
                          "convert with siemens_to_ismrmrd(noise=True) or use combine='sos'")
-    if combine not in ("ci4", "optimal", "sos", "espirit", "none"):
+    if combine not in ("ci4", "optimal", "sos", "espirit", "linear", "none"):
         raise ValueError(f"Unknown combine option {combine!r}")
 
     # Crop to the recon matrix (x: readout oversampling; y: phase oversampling unless kept; z: slice oversampling).
@@ -129,62 +162,143 @@ def reconstruct_cartesian(
     # combine) smooths in-plane with a kernel tied to the matrix size, so the crop is not interchangeable with it:
     # crop after the combine, except where the coil images are needed (no combine, ESPIRiT, per-coil window).
     info = encoding_info(ks.header) if ks.header is not None else None
-    ny_enc = im.shape[-2]
-    ry = ny_enc
+    ny_enc, nx_enc = im.shape[-2], im.shape[-1]
+    ry, rx = ny_enc, nx_enc
 
     def _crop(x):
         if info is None:
             return x
         rx_, ry_, rz_ = info.recon_matrix
         ny_out = ry_ if crop_phase_oversampling else ny_enc
-        return crop_to_size(x, (rz_ if x.shape[-3] > 1 else 1, ny_out, rx_))
+        nx_out = rx_ if crop_readout_oversampling else nx_enc
+        return crop_to_size(x, (rz_ if x.shape[-3] > 1 else 1, ny_out, nx_out))
 
     def _window(x):
         params = window_params if window_params is not None else [None, 0.5, 0.5]
         return ifftc(apply_window(fftc(x), window, params))
 
     if info is not None:
-        ry = info.recon_matrix[1]
+        ry, rx = info.recon_matrix[1], info.recon_matrix[0]
+    psi = None
+    if combine in ("ci4", "optimal", "linear"):
+        psi = imaging_noise_covariance(ks, noise_bandwidth_correction=noise_bandwidth_correction).to(im.device)
+    if combine == "linear":
+        units, maps = _linear_maps(im, ks, linear, psi, t_ave, info)          # from the unwindowed, uncropped image
     crop_first = combine in ("none", "espirit") or (window is not None and window_before_combine)
     if crop_first:
         im = _crop(im)
+        if combine == "linear":
+            maps = _crop(maps)
     if window is not None and window_before_combine:
         im = _window(im)
 
     if combine == "sos":
         im = sos(im, coil_dim=coil_dim).to(im.dtype)
     elif combine == "optimal":
-        invcov = torch.linalg.inv(imaging_noise_covariance(ks).to(im.device))
+        invcov = torch.linalg.inv(psi)
         im = optimal_combine(im, invcov, coil_dim=coil_dim)
     elif combine == "ci4":
         im = ci4_combine(
-            im, imaging_noise_covariance(ks).to(im.device), coil_dim=coil_dim,
+            im, psi, coil_dim=coil_dim,
             echo_dim=ks.dim("contrast"), time_dim=ks.dim("repetition"), t_ave=t_ave)
     elif combine == "espirit":
         im = _espirit_combine(im, ks, espirit or {})
+    elif combine == "linear":
+        lin = linear_combine(im, maps, psi, units=units, coil_dim=coil_dim)
+        im = lin.image
+        meta_linear = {"units": units, "scale": lin.scale, "sigma_rho": lin.sigma_rho}
 
     if not crop_first:
         im = _crop(im)
+        if combine == "linear":
+            meta_linear["scale"] = _crop(meta_linear["scale"])
+            meta_linear["sigma_rho"] = _crop(meta_linear["sigma_rho"])
     if window is not None and not window_before_combine:
         im = _window(im)
 
     if matrix is not None:
+        if combine == "linear":
+            import warnings
+            warnings.warn("reconstruct_cartesian: meta['linear'] scale/sigma_rho stay on the recon grid, not the "
+                          "interpolated `matrix` grid", stacklevel=2)
         mx, my, mz = matrix
         k = fftc(im, norm="forward")
         im = ifftc(resize_center(k, (mz, my, mx)), norm="forward")
 
     out_matrix = (im.shape[-1], im.shape[-2], im.shape[-3])
     kept_y = (not crop_phase_oversampling) and info is not None and ny_enc > ry
+    kept_x = (not crop_readout_oversampling) and info is not None and nx_enc > rx
     slice_geometry = {}
     for s_, g in ks.geometry.items():
         if kept_y:
             g = g.with_fov((g.fov[0], g.fov[1] * ny_enc / ry, g.fov[2]), matrix=(g.matrix[0], ny_enc, g.matrix[2]))
+        if kept_x:
+            g = g.with_fov((g.fov[0] * nx_enc / rx, g.fov[1], g.fov[2]), matrix=(nx_enc, g.matrix[1], g.matrix[2]))
         slice_geometry[s_] = g.with_matrix(out_matrix)
     dims = LOOP_DIMS + (("coil",) if combine == "none" else ()) + ("z", "y", "x")
     return Image(
         data=im, geometry=slice_geometry.get(0), dims=dims, header=ks.header,
-        slice_geometry=slice_geometry, meta={"fft_norm": "ortho"},
+        slice_geometry=slice_geometry,
+        meta={"fft_norm": "ortho", **({"linear": meta_linear} if combine == "linear" else {})},
     )
+
+
+def acquired_fraction(data: torch.Tensor) -> float:
+    """Fraction of (kz, ky, kx) samples acquired (non-zero in any loop/coil index): partial-Fourier fill."""
+    return float(acquired_mask(data).float().mean())
+
+
+def _linear_maps(im: torch.Tensor, ks: KSpace, options: Optional[dict], psi: torch.Tensor, t_ave: tuple[int, int],
+                 info) -> tuple[str, torch.Tensor]:
+    """Units and (gauged) sensitivity maps for ``combine='linear'`` from the unwindowed, uncropped image `im`."""
+    opts = dict(options or {})
+    units = opts.pop("units", None)
+    if units not in ("snr", "rho"):
+        raise ValueError("combine='linear' needs linear=dict(units='snr' or 'rho', ...)")
+    supplied = opts.pop("maps", None)
+    estimator = opts.pop("estimator", None)
+    gauge = opts.pop("gauge", "c")
+    widths = opts.pop("widths_mm", None)
+    esp = dict(opts.pop("espirit", {}) or {})
+    voxel = opts.pop("voxel_size", None)
+    nvs = opts.pop("noise_var_scale", None)
+    if opts:
+        raise ValueError(f"unknown linear options {sorted(opts)}")
+    if supplied is not None and estimator is not None:
+        raise ValueError("give linear['maps'] or linear['estimator'], not both")
+    if supplied is None and estimator not in ("vc", "espirit"):
+        raise ValueError("combine='linear' needs linear['estimator'] ('vc' or 'espirit') or linear['maps']")
+    if (estimator == "vc" and supplied is None or gauge == "a") and widths is None:
+        raise ValueError("linear['widths_mm'] is required for estimator 'vc' and gauge 'a'")
+    if voxel is None:
+        if info is None:
+            raise ValueError("no header: give linear['voxel_size'] = (dy, dx) in mm")
+        voxel = (info.encoded_fov[1] / im.shape[-2], info.encoded_fov[0] / im.shape[-1])
+    if nvs is None:                                     # the reference averages t_ave repetitions
+        nvs = acquired_fraction(ks.data) / (t_ave[1] - t_ave[0])
+    coil_dim = ks.dim("coil")
+
+    # reference: first set/phase/contrast/average, mean of repetitions t_ave (echo 1 / baseline frames), per slice
+    ref = im
+    for name in ("set", "phase", "contrast", "average"):
+        ref = ref.narrow(ks.dim(name), 0, 1)
+    rd = ks.dim("repetition")
+    ref = ref.narrow(rd, t_ave[0], t_ave[1] - t_ave[0]).mean(dim=rd, keepdim=True)
+
+    if supplied is not None:
+        maps = torch.as_tensor(supplied).to(im.device)
+        maps = maps.reshape((1,) * (im.ndim - maps.ndim) + tuple(maps.shape))
+        if tuple(maps.shape[-2:]) != tuple(im.shape[-2:]):
+            raise ValueError(f"linear['maps'] must be on the encoded grid {tuple(im.shape[-2:])} (y, x), "
+                             f"got {tuple(maps.shape[-2:])}")
+    elif estimator == "vc":
+        maps = vc_sensitivities(ref, widths, voxel, coil_dim=coil_dim)
+    else:
+        maps, _ = espirit_sensitivities(ref, psi, coil_dim=coil_dim, **esp)
+    if gauge is not None:
+        maps = apply_gauge(maps, ref, psi, gauge, widths_mm=widths, voxel_size=voxel, noise_var_scale=nvs,
+                           coil_dim=coil_dim)
+    return units, maps
 
 
 def relative_noise_bandwidth(header) -> Optional[float]:
