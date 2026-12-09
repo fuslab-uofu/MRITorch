@@ -191,6 +191,19 @@ def ci4_combine(
     return optimal_combine(im, invcov, ref=ref, phase_ref=phase_ref, coil_dim=coil_dim)
 
 
+def dominant_gain(xs: torch.Tensor, psi: torch.Tensor) -> torch.Tensor:
+    """
+    Dominant constant gain vector ``g`` of coil samples ``xs`` (coil, n): ``g = L u`` with ``u`` the dominant
+    eigenvector of the prewhitened sample covariance (``Psi = L L^H``), phase pinned so ``g[0]`` is real and positive.
+    Shared by `fixed_weight_combine` and gauge (c) of `mritorch.coils.sensitivities`.
+    """
+    chol = torch.linalg.cholesky(psi.to(device=xs.device, dtype=torch.promote_types(xs.dtype, psi.dtype)))
+    z = torch.linalg.solve_triangular(chol, xs.to(chol.dtype), upper=False)   # prewhitened
+    _, vecs = torch.linalg.eigh(z @ z.conj().T)
+    g = chol @ vecs[:, -1]                                             # dominant direction, unwhitened
+    return g * torch.exp(-1j * torch.angle(g[0]))                      # first gain real positive
+
+
 def fixed_weight_combine(
         im: torch.Tensor,
         noise_cov: torch.Tensor,
@@ -234,12 +247,7 @@ def fixed_weight_combine(
     m = torch.broadcast_to(mask.to(x.device), x.shape[1:])
     if not bool(m.any()):
         raise ValueError("mask selects no voxels")
-    xs = x[:, m]                                                       # (coil, n_mask)
-    chol = torch.linalg.cholesky(psi)
-    z = torch.linalg.solve_triangular(chol, xs, upper=False)           # prewhitened
-    _, vecs = torch.linalg.eigh(z @ z.conj().T)
-    g = chol @ vecs[:, -1]                                             # dominant direction, unwhitened
-    g = g * torch.exp(-1j * torch.angle(g[0]))                         # gauge: first gain real positive
+    g = dominant_gain(x[:, m], psi)                                    # (coil,) from (coil, n_mask)
     pg = torch.linalg.solve(psi, g)
     w = pg / torch.sqrt(torch.vdot(g, pg).real)
     combined = torch.tensordot(w.conj(), x.to(cdt), dims=([0], [0]))
