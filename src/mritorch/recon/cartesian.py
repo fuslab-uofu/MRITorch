@@ -113,7 +113,9 @@ def reconstruct_cartesian(
         - ``widths_mm``: (phase-removal, product) smoothing widths in mm for ``"vc"`` and gauge ``"a"``; defaults to
           the legacy `vcCombinePH` rule on the encoded (readout-oversampled) grid, `legacy_vc_widths`.
         - ``espirit``: options for `espirit_sensitivities` (crop defaults to 0).
-        - ``voxel_size``: (dy, dx) in mm; defaults to the encoded FOV / encoded matrix.
+        - ``voxel_size``: (dy, dx) in mm; defaults to the spacing the output geometry gives the encoded grid (recon
+          FOV / recon matrix where the encoded grid is at least the recon matrix, i.e. oversampling; recon FOV /
+          encoded samples where it is smaller, e.g. phase resolution < 100 %).
         - ``noise_var_scale``: image noise variance relative to the covariance, for the gauge's object mask;
           defaults to the acquired fraction of k-space.
 
@@ -228,14 +230,14 @@ def reconstruct_cartesian(
         im = ifftc(resize_center(k, (mz, my, mx)), norm="forward")
 
     out_matrix = (im.shape[-1], im.shape[-2], im.shape[-3])
-    kept_y = (not crop_phase_oversampling) and info is not None and ny_enc > ry
-    kept_x = (not crop_readout_oversampling) and info is not None and nx_enc > rx
+    # in-plane size after the crop, before any `matrix` interpolation (which keeps the FOV)
+    ny_c = min(ny_enc, ry) if (crop_phase_oversampling and info is not None) else ny_enc
+    nx_c = min(nx_enc, rx) if (crop_readout_oversampling and info is not None) else nx_enc
     slice_geometry = {}
     for s_, g in ks.geometry.items():
-        if kept_y:
-            g = g.with_fov((g.fov[0], g.fov[1] * ny_enc / ry, g.fov[2]), matrix=(g.matrix[0], ny_enc, g.matrix[2]))
-        if kept_x:
-            g = g.with_fov((g.fov[0] * nx_enc / rx, g.fov[1], g.fov[2]), matrix=(nx_enc, g.matrix[1], g.matrix[2]))
+        if info is not None:
+            fx, fy = _grid_fov_xy((g.fov[0], g.fov[1]), (rx, ry), (nx_c, ny_c))
+            g = g.with_fov((fx, fy, g.fov[2]))
         slice_geometry[s_] = g.with_matrix(out_matrix)
     dims = LOOP_DIMS + (("coil",) if combine == "none" else ()) + ("z", "y", "x")
     return Image(
@@ -243,6 +245,17 @@ def reconstruct_cartesian(
         slice_geometry=slice_geometry,
         meta={"fft_norm": "ortho", **({"linear": meta_linear} if combine == "linear" else {})},
     )
+
+
+def _grid_fov_xy(fov_xy: tuple[float, float], recon_xy: tuple[int, int], n_xy: tuple[int, int]) -> tuple[float, float]:
+    """
+    In-plane FOV (x, y) of an image grid of `n_xy` samples, given the header's recon FOV and matrix.
+
+    An axis with more samples than the recon matrix (kept oversampling) extends the FOV at the recon spacing; one with
+    fewer (e.g. phase resolution < 100 %, not zero-filled) covers the recon FOV at a coarser spacing. The output
+    geometry of `reconstruct_cartesian` and the default voxel of ``combine='linear'`` both use this.
+    """
+    return tuple(f * n / r if n > r else f for f, r, n in zip(fov_xy, recon_xy, n_xy))  # type: ignore
 
 
 def acquired_fraction(data: torch.Tensor) -> float:
@@ -275,7 +288,14 @@ def _linear_maps(im: torch.Tensor, ks: KSpace, options: Optional[dict], psi: tor
     if voxel is None:
         if info is None:
             raise ValueError("no header: give linear['voxel_size'] = (dy, dx) in mm")
-        voxel = (info.encoded_fov[1] / im.shape[-2], info.encoded_fov[0] / im.shape[-1])
+        # the spacing the recon's output geometry assigns to the encoded grid (`_grid_fov_xy`); the encoded FOV /
+        # matrix can disagree with it (e.g. y with phase oversampling)
+        ny, nx = im.shape[-2], im.shape[-1]
+        rx, ry = info.recon_matrix[0], info.recon_matrix[1]
+        g0 = next(iter(ks.geometry.values()), None)                 # as the output geometry; else the header
+        fov = (g0.fov[0], g0.fov[1]) if g0 is not None else (info.recon_fov[0], info.recon_fov[1])
+        fx, fy = _grid_fov_xy(fov, (rx, ry), (nx, ny))
+        voxel = (fy / ny, fx / nx)
     if nvs is None:                                     # the reference averages t_ave repetitions
         nvs = acquired_fraction(ks.data) / (t_ave[1] - t_ave[0])
     coil_dim = ks.dim("coil")

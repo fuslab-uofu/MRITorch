@@ -130,6 +130,22 @@ class TestEpgFits(unittest.TestCase):
         self.assertGreater(abs(gauss / true - 1), 0.05)
         self.assertLess(abs(ml / true - 1), 0.02)
 
+    def test_ml_rician_removes_noise_floor_bias(self):
+        # one complex channel (a linear coil combine): Rician magnitudes, n_coils=1 (sub-plan P21). Echo-1 SNR 16 on
+        # a ~1 % T2 grid (measured: Gaussian +12.7 %, ML -1.0 %, one grid step); at SNR 12 the ML median keeps ~-3 %
+        # (as with n_coils=20), a finite-SNR ML bias
+        t2 = torch.logspace(math.log10(30.0), math.log10(120.0), 140, dtype=torch.float64)
+        d = cpmg_dictionary(t2, self.d["b1"], torch.tensor([1000.0]), esp_ms=ESP, n_echoes=NE, n_partitions=1)
+        g = torch.Generator().manual_seed(1)
+        b, t = 8, 70                                                     # B1 = 1.0, T2 ~ 60 ms
+        a = 16.0 * d["atoms"][0, b, t].to(torch.float64)
+        m = _chi(a.expand(300, -1), 1.0, 1, g)
+        gauss = fit_t2_epg(m, d)["t2"].median().item()
+        ml = fit_t2_epg_ml(m, d, sigma=1.0, n_coils=1)["t2"].median().item()
+        true = d["t2"][t].item()
+        self.assertGreater(abs(gauss / true - 1), 0.05)
+        self.assertLess(abs(ml / true - 1), 0.02)
+
     def test_ml_far_from_init_and_widened_search(self):
         atoms, t2 = self.d["atoms"][0], self.d["t2"]
         m = (30.0 * atoms[8, 60])[None].to(torch.float64)

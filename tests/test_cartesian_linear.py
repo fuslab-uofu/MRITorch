@@ -255,6 +255,70 @@ class TestLinearRecon(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_IO, "requires ismrmrd")
+class TestLinearDefaultVoxel(unittest.TestCase):
+    """Default voxel = the spacing the output geometry gives the encoded grid (`_grid_fov_xy`; sub-plan P16)."""
+
+    def _ks(self, ny_enc, fov_y, nx_enc=NX, enc_fov_x=320.0, recon=(16, 16), recon_fov_x=160.0, nc=4):
+        header = make_header(encoded_matrix=(nx_enc, ny_enc, 1), encoded_fov=(enc_fov_x, fov_y, 1.6),
+                             recon_matrix=(recon[0], recon[1], 1), recon_fov=(recon_fov_x, fov_y, 1.6))
+        header.acquisitionSystemInformation = xsd.acquisitionSystemInformationType(relativeReceiverNoiseBandwidth=0.8)
+        geom = Geometry(position=(0.0, 0.0, 0.0), read_dir=(1.0, 0.0, 0.0), phase_dir=(0.0, 0.0, 1.0),
+                        slice_dir=(0.0, -1.0, 0.0), fov=(recon_fov_x, fov_y, 1.6), matrix=(recon[0], recon[1], 1))
+        g = torch.Generator().manual_seed(5)
+        y, x = torch.meshgrid(torch.linspace(-1, 1, ny_enc), torch.linspace(-1, 1, nx_enc), indexing="ij")
+        obj = ((x / 0.45) ** 2 + (y / 0.8) ** 2 < 1).to(torch.cfloat)
+        coils = torch.stack([torch.exp(-((x - np.cos(a)) ** 2 + (y - np.sin(a)) ** 2) + 1j * (c + 2 * y))
+                             for c, a in enumerate(2 * np.pi * np.arange(nc) / nc)]) * obj * 100
+        data = _to_kspace(coils.reshape(1, 1, 1, 1, 1, 1, nc, 1, ny_enc, nx_enc))
+        data = data + torch.randn(data.shape, dtype=torch.cfloat, generator=g)
+        noise = torch.randn(nc, 4000, dtype=torch.cfloat, generator=g)
+        return KSpace(data=data, header=header, noise=noise, geometry={0: geom},
+                      sample_time_us=4.0, noise_sample_time_us=4.0)
+
+    def _assert_maps_voxel_is_output_voxel(self, ks, expect_dy, expect_dx):
+        # the encoded grid is the output grid when nothing is cropped: its geometry gives the maps' voxel
+        full = reconstruct_cartesian(ks, combine="linear", crop_phase_oversampling=False,
+                                     crop_readout_oversampling=False)
+        res = full.slice_geometry[0].resolution
+        self.assertAlmostEqual(res[1], expect_dy, places=4)
+        self.assertAlmostEqual(res[0], expect_dx, places=4)
+        explicit = reconstruct_cartesian(ks, combine="linear", crop_phase_oversampling=False,
+                                         crop_readout_oversampling=False,
+                                         linear=dict(voxel_size=(res[1], res[0])))
+        self.assertTrue(torch.equal(full.data, explicit.data))
+
+    def test_phase_oversampling_and_dx_ne_dy(self):
+        ks = self._ks(ny_enc=20, fov_y=240.0)                       # (dy, dx) = (240/16, 160/16) = (15, 10)
+        self._assert_maps_voxel_is_output_voxel(ks, 15.0, 10.0)
+        default = reconstruct_cartesian(ks, combine="linear").data
+        old_rule = reconstruct_cartesian(ks, combine="linear", linear=dict(voxel_size=(12.0, 10.0))).data
+        swapped = reconstruct_cartesian(ks, combine="linear", linear=dict(voxel_size=(10.0, 15.0))).data
+        self.assertFalse(torch.allclose(default, old_rule))           # encoded FOV / encoded lines = 240 / 20
+        self.assertFalse(torch.allclose(default, swapped))
+
+    def test_phase_resolution_below_100_percent(self):
+        ks = self._ks(ny_enc=12, fov_y=240.0)                       # 12 lines over the 240 mm recon FOV: dy = 20
+        self._assert_maps_voxel_is_output_voxel(ks, 20.0, 10.0)
+
+    def test_mid373_and_mid383_headers(self):
+        # MID 373: 140 encoded lines (phase oversampling) over 204.8 mm, recon 128; MID 383: 128 lines
+        for ny_enc in (140, 128):
+            ks = self._ks(ny_enc=ny_enc, fov_y=204.8, nx_enc=320, enc_fov_x=512.0, recon=(160, 128),
+                          recon_fov_x=256.0, nc=2)
+            self._assert_maps_voxel_is_output_voxel(ks, 1.6, 1.6)
+
+    def test_output_geometry_spacing_for_every_crop_option(self):
+        ks = self._ks(ny_enc=20, fov_y=240.0)
+        for crop_y in (True, False):
+            for crop_x in (True, False):
+                out = reconstruct_cartesian(ks, combine="linear", crop_phase_oversampling=crop_y,
+                                            crop_readout_oversampling=crop_x)
+                res = out.slice_geometry[0].resolution
+                self.assertAlmostEqual(res[0], 10.0, msg=(crop_y, crop_x))
+                self.assertAlmostEqual(res[1], 15.0, msg=(crop_y, crop_x))
+
+
+@unittest.skipUnless(HAS_IO, "requires ismrmrd")
 class TestLinearNoiseSigma(unittest.TestCase):
     """cartesian_noise_sigma(combine='linear'): sigma per real component of the SNR-unit image (D12)."""
 
