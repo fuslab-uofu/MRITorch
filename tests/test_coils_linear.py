@@ -45,11 +45,12 @@ def _max_imag_rho(psi):
 
 
 class TestLinearCombine(unittest.TestCase):
-    def test_units_required_and_validated(self):
+    def test_units_default_rho_and_validated(self):
         psi, _ = _psi()
         b = _maps()
-        with self.assertRaises(TypeError):
-            linear_combine(b, b, psi, coil_dim=0)
+        default = linear_combine(b, b, psi, coil_dim=0)                    # D27: rho by default
+        rho = linear_combine(b, b, psi, units="rho", coil_dim=0)
+        self.assertTrue(torch.equal(default.image, rho.image))
         with self.assertRaises(ValueError):
             linear_combine(b, b, psi, units="magnitude", coil_dim=0)
 

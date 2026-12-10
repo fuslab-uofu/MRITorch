@@ -16,6 +16,7 @@ except ImportError:
 if HAS_IO:
     import ismrmrd.xsd as xsd
     from mritorch.coils import apply_gauge, linear_combine, vc_sensitivities
+    from mritorch.coils.sensitivities import legacy_vc_widths
     from mritorch.data import KSpace
     from mritorch.filters import apply_window
     from mritorch.geometry import Geometry
@@ -89,16 +90,32 @@ class TestLinearRecon(unittest.TestCase):
         k, noise = _noise()
         ks = _ks(_to_kspace(im) + k, noise)
         with self.assertRaises(ValueError):
-            reconstruct_cartesian(ks, combine="linear")                            # no options
+            reconstruct_cartesian(ks, combine="linear", linear=dict(units="magnitude"))
         with self.assertRaises(ValueError):
-            reconstruct_cartesian(ks, combine="linear", linear=dict(estimator="vc", widths_mm=WIDTHS))   # no units
-        with self.assertRaises(ValueError):
-            reconstruct_cartesian(ks, combine="linear", linear=dict(units="snr", widths_mm=WIDTHS))      # no estimator
-        with self.assertRaises(ValueError):
-            reconstruct_cartesian(ks, combine="linear", linear=dict(units="snr", estimator="vc"))        # vc needs widths
+            reconstruct_cartesian(ks, combine="linear", linear=dict(estimator="bart"))
         with self.assertRaises(ValueError):
             reconstruct_cartesian(_ks(_to_kspace(im), None), combine="linear",
                                   linear=dict(units="snr", estimator="vc", widths_mm=WIDTHS))         # no noise scan
+
+    def test_defaults(self):
+        # D26/D27: units "rho", estimator "vc", gauge "a", widths by the legacy grid rule on the encoded grid
+        im, _ = _coil_images()
+        k, noise = _noise()
+        ks = _ks(_to_kspace(im) + k, noise)
+        widths = legacy_vc_widths(NX, VOX[1])
+        expect = reconstruct_cartesian(ks, combine="linear",
+                                       linear=dict(units="rho", estimator="vc", gauge="a", widths_mm=widths))
+        for opts in (None, {}):
+            out = reconstruct_cartesian(ks, combine="linear", linear=opts)
+            self.assertTrue(torch.equal(out.data, expect.data))
+            self.assertEqual(out.meta["linear"]["units"], "rho")
+        full = mirror_about_centre(ifftc(ks.data, dim=(-3, -2, -1)), dims=(-2, -1))
+        psi = imaging_noise_covariance(ks)
+        ref = full[:, :1, :1, :1, :1, :1]
+        maps = apply_gauge(vc_sensitivities(ref, widths, VOX, coil_dim=6), ref, psi, "a", widths_mm=widths,
+                           voxel_size=VOX, coil_dim=6)
+        manual = crop_to_size(linear_combine(full, maps, psi, units="rho", coil_dim=6).image, (1, 16, 16))
+        self.assertTrue(torch.allclose(expect.data, manual, atol=1e-4 * float(manual.abs().max())))
 
     def test_matches_manual_pipeline(self):
         # maps from echo 1 of the unwindowed, readout-oversampled image, gauge (c), combine every echo, then crop

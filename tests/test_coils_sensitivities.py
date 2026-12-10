@@ -5,8 +5,8 @@ import numpy as np
 import torch
 
 from mritorch.coils import linear_combine, snr_efficiency
-from mritorch.coils.sensitivities import (apply_gauge, espirit_sensitivities, lowpass, object_mask, phase_residues,
-                                          vc_sensitivities, virtual_coil_weights)
+from mritorch.coils.sensitivities import (apply_gauge, espirit_sensitivities, legacy_vc_widths, lowpass, object_mask,
+                                          phase_residues, vc_sensitivities, virtual_coil_weights)
 
 NC = 8
 N = 64
@@ -129,6 +129,43 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(mask.shape, inside.shape)
         self.assertLess(float(mask[~inside].float().mean()), 0.01)
         self.assertGreater(float(mask[inside].float().mean()), 0.95)
+
+
+class TestLegacyWidths(unittest.TestCase):
+    """Default VC widths follow vcCombinePH's grid rule (D27): Hann half-widths fix(nx/24) and 12 k-space samples."""
+
+    def test_rule(self):
+        w_phase, w_product = legacy_vc_widths(320, 1.6)                  # MID 383: 2x-oversampled readout, 512 mm
+        self.assertAlmostEqual(w_phase, 512 / 13)                         # fix(320 / 24) = 13
+        self.assertAlmostEqual(w_product, 512 / 12)
+        self.assertEqual(legacy_vc_widths(256, 1.0), (256 / 10, 256 / 12))
+        with self.assertRaises(ValueError):
+            legacy_vc_widths(23, 1.0)                                     # fix(nx / 24) = 0: no legacy filter
+
+    def test_matches_dlpsmooth_cutoff(self):
+        # passband width only: dlpsmooth's Hann window of half-width xsz samples has cutoff xsz / FOV, i.e. width
+        # FOV / xsz (its one-sample offset from DC is not ported; see legacy_vc_widths)
+        nx, dx = 96, 2.0
+        w_phase, _ = legacy_vc_widths(nx, dx)
+        xsz = nx // 24
+        f = torch.fft.fftfreq(nx, d=dx, dtype=torch.float64)
+        self.assertEqual(int((f.abs() < 1 / w_phase).sum()), 2 * xsz - 1)   # nonzero taps (ends of the Hann are 0)
+
+    def test_defaults_in_estimator_and_gauge(self):
+        psi, _ = _psi()
+        m, _, _ = _object()
+        p = _maps(False) * m
+        widths = legacy_vc_widths(N, VOX[1])
+        self.assertTrue(torch.equal(vc_sensitivities(p, None, VOX, coil_dim=0),
+                                    vc_sensitivities(p, widths, VOX, coil_dim=0)))
+        self.assertTrue(torch.equal(vc_sensitivities(p, voxel_size=VOX, coil_dim=0),
+                                    vc_sensitivities(p, widths, VOX, coil_dim=0)))
+        self.assertTrue(torch.equal(virtual_coil_weights(p, psi, "a", voxel_size=VOX, coil_dim=0),
+                                    virtual_coil_weights(p, psi, "a", widths_mm=widths, voxel_size=VOX, coil_dim=0)))
+        with self.assertRaises(ValueError):
+            vc_sensitivities(p, widths, coil_dim=0)                       # voxel size still required
+        with self.assertRaises(ValueError):
+            virtual_coil_weights(p, psi, "a", coil_dim=0)
 
 
 class TestEstimators(unittest.TestCase):

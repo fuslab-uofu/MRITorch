@@ -103,13 +103,15 @@ def reconstruct_cartesian(
         image of the first set/phase/contrast/average and the mean of repetitions ``t_ave`` of each slice
         (echo 1 for multi-echo data, the baseline frames for dynamic data), then applied to every image:
 
-        - ``units`` (required): ``"snr"`` or ``"rho"`` (see `linear_combine`).
-        - ``estimator``: ``"vc"`` (`vc_sensitivities`) or ``"espirit"`` (`espirit_sensitivities`); required
-          unless ``maps`` is given.
+        - ``units``: ``"rho"`` (default) or ``"snr"`` (see `linear_combine`). `cartesian_noise_sigma` returns the
+          ``"snr"``-unit sigma; for ``"rho"`` multiply it by ``meta['linear']['sigma_rho']``.
+        - ``estimator``: ``"vc"`` (`vc_sensitivities`, default) or ``"espirit"`` (`espirit_sensitivities`); not used
+          when ``maps`` is given.
         - ``maps``: sensitivity maps on the encoded (readout-oversampled) grid, broadcastable to the coil images
           (e.g. ``(coil, z, y, x)``), instead of estimating them.
-        - ``gauge``: ``"a"``, ``"b"``, ``"c"`` (default, provisional) or None (no rotation), see `apply_gauge`.
-        - ``widths_mm``: (phase-removal, product) smoothing widths in mm; required for ``"vc"`` and gauge ``"a"``.
+        - ``gauge``: ``"a"`` (default), ``"b"``, ``"c"`` or None (no rotation), see `apply_gauge`.
+        - ``widths_mm``: (phase-removal, product) smoothing widths in mm for ``"vc"`` and gauge ``"a"``; defaults to
+          the legacy `vcCombinePH` rule on the encoded (readout-oversampled) grid, `legacy_vc_widths`.
         - ``espirit``: options for `espirit_sensitivities` (crop defaults to 0).
         - ``voxel_size``: (dy, dx) in mm; defaults to the encoded FOV / encoded matrix.
         - ``noise_var_scale``: image noise variance relative to the covariance, for the gauge's object mask;
@@ -252,12 +254,12 @@ def _linear_maps(im: torch.Tensor, ks: KSpace, options: Optional[dict], psi: tor
                  info) -> tuple[str, torch.Tensor]:
     """Units and (gauged) sensitivity maps for ``combine='linear'`` from the unwindowed, uncropped image `im`."""
     opts = dict(options or {})
-    units = opts.pop("units", None)
+    units = opts.pop("units", "rho")
     if units not in ("snr", "rho"):
-        raise ValueError("combine='linear' needs linear=dict(units='snr' or 'rho', ...)")
+        raise ValueError(f"linear['units'] must be 'snr' or 'rho', got {units!r}")
     supplied = opts.pop("maps", None)
     estimator = opts.pop("estimator", None)
-    gauge = opts.pop("gauge", "c")
+    gauge = opts.pop("gauge", "a")
     widths = opts.pop("widths_mm", None)
     esp = dict(opts.pop("espirit", {}) or {})
     voxel = opts.pop("voxel_size", None)
@@ -266,10 +268,10 @@ def _linear_maps(im: torch.Tensor, ks: KSpace, options: Optional[dict], psi: tor
         raise ValueError(f"unknown linear options {sorted(opts)}")
     if supplied is not None and estimator is not None:
         raise ValueError("give linear['maps'] or linear['estimator'], not both")
-    if supplied is None and estimator not in ("vc", "espirit"):
-        raise ValueError("combine='linear' needs linear['estimator'] ('vc' or 'espirit') or linear['maps']")
-    if (estimator == "vc" and supplied is None or gauge == "a") and widths is None:
-        raise ValueError("linear['widths_mm'] is required for estimator 'vc' and gauge 'a'")
+    if supplied is None:
+        estimator = "vc" if estimator is None else estimator
+        if estimator not in ("vc", "espirit"):
+            raise ValueError(f"linear['estimator'] must be 'vc' or 'espirit', got {estimator!r}")
     if voxel is None:
         if info is None:
             raise ValueError("no header: give linear['voxel_size'] = (dy, dx) in mm")

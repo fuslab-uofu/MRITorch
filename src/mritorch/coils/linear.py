@@ -7,7 +7,7 @@ downstream use (magnitude or complex fits, phase differences). Unlike the self-r
 `mritorch.coils.combine` (`ci4_combine`, `virtual_coil_combine`), the weights do not depend on the data being
 combined; estimate the maps once (e.g. from echo 1 or baseline frames) and reuse them.
 
-Two output units (``units`` is required; there is no default):
+Two output units (``units``, default ``"rho"``):
 
 - ``"snr"``: ``y = b^H Psi^-1 p / sqrt(b^H Psi^-1 b)``, unit complex noise variance in the units of ``Psi``
   (Kellman & McVeigh, MRM 2005); the magnitude is the image SNR.
@@ -49,7 +49,7 @@ def linear_combine(
         maps: torch.Tensor,
         psi: torch.Tensor,
         *,
-        units: str,
+        units: str="rho",
         coil_dim: int=-4,
         ) -> LinearCombine:
     """
@@ -66,8 +66,8 @@ def linear_combine(
     psi : torch.Tensor
         Noise covariance ``Psi[j, k] = E[n_j conj(n_k)]`` per k-space sample at the imaging dwell, shape
         ``(coil, coil)``.
-    units : {"snr", "rho"}
-        Output units (keyword-only, required; see the module docstring).
+    units : {"snr", "rho"}, optional
+        Output units (keyword-only; default "rho", see the module docstring).
     coil_dim : int, optional
         Coil axis. Defaults to -4.
 

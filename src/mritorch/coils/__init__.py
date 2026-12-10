@@ -4,7 +4,7 @@ from mritorch.coils.espirit import espirit_maps, calibration_matrix, calibration
 from mritorch.coils.sense import sense_combine
 from mritorch.coils.linear import linear_combine, snr_efficiency, LinearCombine
 from mritorch.coils.sensitivities import (vc_sensitivities, espirit_sensitivities, apply_gauge, virtual_coil_weights,
-                                          object_mask, phase_residues, lowpass)
+                                          object_mask, phase_residues, lowpass, legacy_vc_widths)
 
 __all__ = [
     "noise_covariance", "prewhiten",
@@ -12,5 +12,5 @@ __all__ = [
     "espirit_maps", "calibration_matrix", "calibration_region", "signal_space", "sense_combine",
     "linear_combine", "snr_efficiency", "LinearCombine",
     "vc_sensitivities", "espirit_sensitivities", "apply_gauge", "virtual_coil_weights", "object_mask", "phase_residues",
-    "lowpass",
+    "lowpass", "legacy_vc_widths",
 ]

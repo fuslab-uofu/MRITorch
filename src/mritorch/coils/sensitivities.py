@@ -30,8 +30,9 @@ A constant-weight virtual coil ((b), (c)) can vanish where coils have opposed ph
 (a) cannot, but its output phase is relative to the reference's smoothed phase.
 
 Smoothing (`lowpass`) is a separable k-space Hann low-pass over the last two (y, x) axes with cutoff
-``1 / width_mm`` cycles/mm, so widths are physical and grid-independent. The legacy `vcCombinePH` filters
-(half-widths ``nx // 24`` and 12 samples) correspond to widths ``24 dx`` and ``nx dx / 12`` along x.
+``1 / width_mm`` cycles/mm. The default widths follow the legacy `vcCombinePH` rule (`legacy_vc_widths`): its
+Hann filters of half-width ``fix(nx / 24)`` (phase removal) and 12 (product) k-space samples along the readout are
+widths ``nx dx / fix(nx / 24)`` (about ``24 dx``) and ``nx dx / 12``, so the physical smoothing scales with the grid.
 """
 from __future__ import annotations
 import math
@@ -44,6 +45,31 @@ from mritorch.coils.espirit import espirit_maps
 from mritorch.fft import fftc
 
 GAUGES = ("a", "b", "c")
+
+
+def legacy_vc_widths(nx: int, dx: float) -> tuple[float, float]:
+    """
+    Default (phase-removal, product) smoothing widths in mm: the legacy `vcCombinePH` filters on this grid.
+
+    `vcCombinePH` smooths with `dlpsmooth` Hann windows of half-width ``fix(nx / 24)`` and 12 k-space samples; on a
+    readout of `nx` samples (including oversampling) at spacing `dx` mm the cutoff is ``half_width / (nx dx)``, so the
+    widths for `lowpass` are ``nx dx / fix(nx / 24)`` and ``nx dx / 12``: the same Hann window and cutoff as
+    `dlpsmooth` along x, except that `dlpsmooth`'s window is centred one k-space sample off DC (its ``fftshift``
+    should be ``ifftshift``) and `lowpass`'s is centred. Along y, `lowpass` uses the same mm width, whereas
+    `dlpsmooth` uses the same number of samples, i.e. a width ``ny dy / half_width``: the two differ by
+    ``FOV_y / FOV_x`` (with 2x readout oversampling and a square FOV, `lowpass` smooths 2x wider along y).
+    """
+    if nx < 24:
+        raise ValueError(f"the legacy width rule needs nx >= 24 (fix(nx / 24) > 0), got nx = {nx}; "
+                         "pass widths_mm explicitly")
+    fov = nx * float(dx)
+    return fov / (nx // 24), fov / 12
+
+
+def _default_widths(widths_mm, ref: torch.Tensor, voxel_size) -> tuple[float, float]:
+    if voxel_size is None:
+        raise ValueError("voxel_size = (dy, dx) in mm is required")
+    return tuple(widths_mm) if widths_mm is not None else legacy_vc_widths(ref.shape[-1], voxel_size[1])
 
 
 def lowpass(x: torch.Tensor, width_mm: float, voxel_size: Sequence[float]) -> torch.Tensor:
@@ -148,8 +174,8 @@ def object_mask(
 
 def vc_sensitivities(
         ref: torch.Tensor,
-        widths_mm: Sequence[float],
-        voxel_size: Sequence[float],
+        widths_mm: Optional[Sequence[float]]=None,
+        voxel_size: Optional[Sequence[float]]=None,
         coil_dim: int=-4,
         ) -> torch.Tensor:
     """
@@ -163,10 +189,11 @@ def vc_sensitivities(
     ----------
     ref : torch.Tensor
         Complex coil images to estimate the maps from (e.g. echo 1), ``(..., coil, ..., y, x)``.
-    widths_mm : (w_phase, w_product)
-        Smoothing widths in mm for the phase removal and for the product (`lowpass`).
+    widths_mm : (w_phase, w_product), optional
+        Smoothing widths in mm for the phase removal and for the product (`lowpass`). Defaults to the legacy rule
+        on the grid of `ref` (`legacy_vc_widths`, from its last axis and ``dx``).
     voxel_size : (dy, dx)
-        Voxel size in mm.
+        Voxel size in mm (required).
     coil_dim : int, optional
         Coil axis. Defaults to -4.
 
@@ -175,7 +202,7 @@ def vc_sensitivities(
     torch.Tensor
         Maps with the shape of `ref`.
     """
-    w_phase, w_product = widths_mm
+    w_phase, w_product = _default_widths(widths_mm, ref, voxel_size)
     c = torch.exp(-1j * torch.angle(lowpass(ref, w_phase, voxel_size)))
     v = torch.sum(c * ref, dim=coil_dim, keepdim=True)
     return lowpass(ref * v.conj(), w_product, voxel_size)
@@ -257,7 +284,8 @@ def virtual_coil_weights(
     gauge : {"a", "b", "c"}
         Gauge.
     widths_mm, voxel_size : optional
-        Required for gauge "a": its phase-removal smoothing is ``widths_mm[0]``.
+        Gauge "a" smooths with the phase-removal width ``widths_mm[0]`` (default: `legacy_vc_widths` on the grid of
+        `ref`) and needs `voxel_size`.
     mask : torch.Tensor, optional
         Gauge "b": the reference region R; gauge "c": the voxels ``g`` is estimated from. Defaults to
         `object_mask` (with `noise_var_scale`).
@@ -272,9 +300,10 @@ def virtual_coil_weights(
     if gauge not in GAUGES:
         raise ValueError(f"gauge must be one of {GAUGES}, got {gauge!r}")
     if gauge == "a":
-        if widths_mm is None or voxel_size is None:
-            raise ValueError("gauge 'a' needs widths_mm and voxel_size")
-        return torch.exp(-1j * torch.angle(lowpass(ref, widths_mm[0], voxel_size)))
+        if voxel_size is None:
+            raise ValueError("gauge 'a' needs voxel_size")
+        w_phase = _default_widths(widths_mm, ref, voxel_size)[0]
+        return torch.exp(-1j * torch.angle(lowpass(ref, w_phase, voxel_size)))
 
     n = ref.shape[coil_dim]
     shape = [1] * ref.ndim
